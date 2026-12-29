@@ -10,6 +10,7 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastAction = "No commands yet"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        KeyboardLayout.shared.follow()
         item.button?.image = NSImage(systemSymbolName: "scope", accessibilityDescription: "xTool MCP Helper")
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -43,7 +44,11 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let deadline = Date().addingTimeInterval(request.timeout)
             return Reply.success(try work.sync {
                 guard Date() < deadline else { throw HelperError("busy", "The helper is still working on another command.") }
-                let result = try run(request.command, deadline)
+                let result = try run(request.command, deadline) { [approvals] in
+                    guard approvals.isAllowed(client) else {
+                        throw HelperError("turned_off", "Live control was turned off while the command was running. Check the project before retrying.")
+                    }
+                }
                 let summary = request.command.summary
                 DispatchQueue.main.async { self.lastAction = summary }
                 return result
@@ -66,7 +71,9 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ? HelperError("not_allowed", "The user did not allow this connection in xTool MCP Helper. Do not work round this.")
                 : HelperError("turned_off", "Live control is turned off in the xTool MCP Helper menu. Only the user should turn it back on.")
         case .ask:
-            DispatchQueue.main.async { self.ask(client) }
+            // Not DispatchQueue.main: a question open inside one of its blocks would hold up all the others.
+            RunLoop.main.perform { self.ask(client) }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
             throw waiting
         }
     }
@@ -93,17 +100,18 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if answer == .alertThirdButtonReturn { approvals.isOn = false }
     }
 
-    private func run(_ command: Command, _ deadline: Date) throws -> Any {
-        let studio = try Studio.running(deadline: deadline)
+    private func run(_ command: Command, _ deadline: Date, _ checkAllowed: @escaping () throws -> Void) throws -> Any {
+        try checkAllowed()
+        let studio = try Studio.running(deadline: deadline, checkAllowed: checkAllowed)
         let trusted = AXIsProcessTrusted()
         if command == .status {
             guard let studio else { return ["running": false, "windows": [], "accessibilityGranted": trusted] as [String: Any] }
-            let windows = trusted ? try studio.readWindows() : []
+            let titles = trusted ? studio.windowTitles() : nil
             return [
                 "running": true, "processId": studio.processId, "version": studio.version ?? NSNull(),
-                "windowsAvailable": trusted, "accessibilityGranted": trusted,
-                "windows": windows.map {
-                    ["processId": studio.processId, "title": $0.nodes.first?.title ?? NSNull(), "version": studio.version ?? NSNull()] as [String: Any]
+                "windowsAvailable": titles != nil, "accessibilityGranted": trusted,
+                "windows": (titles ?? []).map {
+                    ["processId": studio.processId, "title": $0 ?? NSNull(), "version": studio.version ?? NSNull()] as [String: Any]
                 }
             ] as [String: Any]
         }

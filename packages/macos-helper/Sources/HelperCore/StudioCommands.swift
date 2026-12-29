@@ -12,6 +12,7 @@ public struct StudioCommands {
         let path: String?
         let title: String
         let active: Bool
+        let isComplete: Bool
     }
 
     struct Layer {
@@ -112,6 +113,9 @@ public struct StudioCommands {
     private func withDocument(_ path: String, _ body: (Document) throws -> String) throws -> String {
         let matches = try documents().filter { $0.active && $0.path == path }
         guard matches.count == 1 else { return matches.isEmpty ? "project_not_active" : "ambiguous" }
+        guard matches[0].isComplete else {
+            throw HelperError("incomplete", "Some of Studio's controls could not be read, so the helper made no further changes. Check the project before retrying.")
+        }
         return try body(matches[0])
     }
 
@@ -139,7 +143,8 @@ public struct StudioCommands {
                 }
                 return Document(node: node, children: children, path: Self.projectPath(node.url ?? node.value),
                                 title: String(title.dropLast(Self.titleSuffix.count)),
-                                active: frontmost && window.isMain && editor)
+                                active: frontmost && window.isMain && editor && node.visible,
+                                isComplete: window.isComplete)
             }
         }
     }
@@ -163,7 +168,7 @@ public struct StudioCommands {
 
     /// Matches on the visible label alone. An identifier could end up on a different button in a later version of Studio.
     static func buttons(_ nodes: [UINode], _ labels: [String]) -> [UINode] {
-        nodes.filter { $0.role == "AXButton" && $0.enabled && labels.contains($0.text) }
+        nodes.filter { $0.role == "AXButton" && $0.enabled && $0.visible && labels.contains($0.text) }
     }
 
     static func previewOpen(_ document: Document) -> Bool {
@@ -195,7 +200,7 @@ public struct StudioCommands {
 
     private func summarize(_ document: Document, processId: Int) -> [String: Any] {
         let children = document.children
-        let labels = children.map(\.text).filter { !$0.isEmpty }
+        let labels = children.map(\.caption).filter { !$0.isEmpty }
         let status = labels.firstIndex { Self.connections[$0.lowercased()] != nil }
         func orNull(_ value: Any?) -> Any { value ?? NSNull() }
         func after(_ headings: [String]) -> String? {

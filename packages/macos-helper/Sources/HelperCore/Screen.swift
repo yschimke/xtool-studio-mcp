@@ -13,16 +13,25 @@ public struct UINode {
     public var enabled: Bool
     public var selected: Bool
     public var focused: Bool
+    public var visible: Bool
 
     public init(handle: Int, depth: Int, role: String, identifier: String? = nil, title: String? = nil, value: String? = nil,
-                label: String? = nil, url: String? = nil, enabled: Bool = true, selected: Bool = false, focused: Bool = false) {
+                label: String? = nil, url: String? = nil, enabled: Bool = true, selected: Bool = false, focused: Bool = false, visible: Bool = true) {
         self.handle = handle; self.depth = depth; self.role = role; self.identifier = identifier; self.title = title
         self.value = value; self.label = label; self.url = url; self.enabled = enabled; self.selected = selected; self.focused = focused
+        self.visible = visible
     }
 
     /// The text a person sees on the control.
     public var text: String {
         [title, value, label].compactMap { $0 }.first { !$0.isEmpty } ?? ""
+    }
+
+    /// Narrower than `text`: leaves out icon descriptions and control states, which would shift the order of labels
+    /// that the snapshot reads a device, mode or material from.
+    var caption: String {
+        if let title, !title.isEmpty { return title }
+        return ["AXStaticText", "AXTextField", "AXWebArea", "AXDocument"].contains(role) ? value ?? "" : ""
     }
 }
 
@@ -30,9 +39,12 @@ public struct UIWindow {
     /// Depth-first, so an element's descendants follow it with a greater depth.
     public var nodes: [UINode]
     public var isMain: Bool
+    /// False when some controls could not be read, so a match may not be the only one.
+    public var isComplete: Bool
 
-    public init(nodes: [UINode], isMain: Bool) {
+    public init(nodes: [UINode], isMain: Bool, isComplete: Bool = true) {
         self.nodes = nodes
+        self.isComplete = isComplete
         self.isMain = isMain
     }
 }

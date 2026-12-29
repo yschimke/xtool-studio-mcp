@@ -15,13 +15,17 @@ final class Studio: StudioScreen {
     private static let maximumDepth = 80
     private static let attributes = [
         kAXRoleAttribute, kAXIdentifierAttribute, kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute,
-        kAXURLAttribute, kAXEnabledAttribute, kAXSelectedAttribute, kAXFocusedAttribute, kAXChildrenAttribute
+        kAXURLAttribute, kAXEnabledAttribute, kAXSelectedAttribute, kAXFocusedAttribute, "AXVisible", kAXChildrenAttribute
     ] as [String]
 
     private let app: NSRunningApplication
     private let root: AXUIElement
     private let deadline: Date
+    private let checkAllowed: () throws -> Void
     private var elements: [AXUIElement] = []
+    private var isComplete = true
+    /// The Studio process whose page content is known to be exposed. Used only on the serial command queue.
+    private static var preparedProcess: pid_t?
 
     var processId: Int { Int(app.processIdentifier) }
     var version: String? {
@@ -29,14 +33,15 @@ final class Studio: StudioScreen {
     }
 
     /// Returns nil when Studio is not running and throws when something else is using its identifier.
-    static func running(deadline: Date) throws -> Studio? {
+    /// `checkAllowed` runs before every read, press, edit and key, so turning live control off stops a command part way.
+    static func running(deadline: Date, checkAllowed: @escaping () throws -> Void = {}) throws -> Studio? {
         let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).filter { !$0.isTerminated }
         guard !candidates.isEmpty else { return nil }
         guard candidates.count == 1 else { throw HelperError("studio_ambiguous", "More than one copy of xTool Studio is running.") }
         guard isGenuine(candidates[0].processIdentifier) else {
             throw HelperError("studio_unverified", "The running app that calls itself xTool Studio is not signed by Makeblock, so the helper will not touch it.")
         }
-        return Studio(candidates[0], deadline)
+        return Studio(candidates[0], deadline, checkAllowed)
     }
 
     private static func isGenuine(_ pid: pid_t) -> Bool {
@@ -47,28 +52,57 @@ final class Studio: StudioScreen {
         return SecCodeCheckValidity(code, [], rule) == errSecSuccess
     }
 
-    private init(_ app: NSRunningApplication, _ deadline: Date) {
+    private init(_ app: NSRunningApplication, _ deadline: Date, _ checkAllowed: @escaping () throws -> Void) {
         self.app = app
         self.deadline = deadline
+        self.checkAllowed = checkAllowed
         root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 2)
+        // Set on the system-wide element, this applies to every element the helper reads.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
     }
 
     // MARK: StudioScreen
 
     var isFrontmost: Bool { NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier }
 
+    /// Nil when Studio does not answer.
+    func windowTitles() -> [String?]? {
+        (copy(root, kAXWindowsAttribute) as? [AXUIElement])?.map { copy($0, kAXTitleAttribute) as? String }
+    }
+
     func readWindows() throws -> [UIWindow] {
         // Electron's documented switch for exposing page content to assistive apps.
         AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        guard Self.preparedProcess != app.processIdentifier else { return try readOnce() }
+        // Electron fills in the content some time after the switch, so give the first read a few seconds.
+        let limit = min(deadline.addingTimeInterval(-1), Date().addingTimeInterval(4))
+        var previous = -1
+        while true {
+            let windows = try readOnce()
+            let count = windows.reduce(0) { $0 + $1.nodes.count }
+            let hasContent = windows.contains { window in
+                window.nodes.indices.contains { window.nodes[$0].role == "AXWebArea" && $0 + 1 < window.nodes.count
+                    && window.nodes[$0 + 1].depth > window.nodes[$0].depth }
+            }
+            if (hasContent && count == previous) || Date() >= limit {
+                if hasContent { Self.preparedProcess = app.processIdentifier }
+                return windows
+            }
+            previous = count
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+    }
+
+    private func readOnce() throws -> [UIWindow] {
         elements = []
         guard let windows = copy(root, kAXWindowsAttribute) as? [AXUIElement] else {
             throw HelperError("studio_unreadable", "xTool Studio did not answer. Check that it is responding.")
         }
         return try windows.map { window in
             var nodes: [UINode] = []
+            isComplete = true
             try visit(window, 0, &nodes)
-            return UIWindow(nodes: nodes, isMain: copy(window, kAXMainAttribute) as? Bool == true)
+            return UIWindow(nodes: nodes, isMain: copy(window, kAXMainAttribute) as? Bool == true, isComplete: isComplete)
         }
     }
 
@@ -81,15 +115,13 @@ final class Studio: StudioScreen {
     func perform(_ action: String, on handle: Int) throws -> Bool {
         try checkTime()
         guard let element = element(handle) else { return false }
-        let result = AXUIElementPerformAction(element, action as CFString)
-        if result == .success { settle() }
-        return result == .success
+        return try confirm(AXUIElementPerformAction(element, action as CFString))
     }
 
     func setValue(_ value: String, on handle: Int) throws -> Bool {
         try checkTime()
         guard let element = element(handle) else { return false }
-        return AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString) == .success
+        return try confirm(AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString))
     }
 
     func currentValue(of handle: Int) -> String? { element(handle).flatMap { Self.string(copy($0, kAXValueAttribute)) } }
@@ -97,7 +129,15 @@ final class Studio: StudioScreen {
 
     func send(_ key: FixedKey) throws {
         try checkTime()
-        let code: CGKeyCode = key == .commandS ? 1 : 36
+        let code: CGKeyCode
+        switch key {
+        case .returnKey: code = 36
+        case .commandS:
+            guard let found = KeyboardLayout.shared.keyCodeForS else {
+                throw HelperError("key_failed", "The current keyboard layout has no S key. Save the project in Studio.")
+            }
+            code = found
+        }
         for down in [true, false] {
             guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
                 throw HelperError("key_failed", "The helper could not create the key press.")
@@ -110,18 +150,20 @@ final class Studio: StudioScreen {
     // MARK: Reading elements
 
     private func visit(_ element: AXUIElement, _ depth: Int, _ nodes: inout [UINode]) throws {
-        guard depth <= Self.maximumDepth, nodes.count < Self.maximumNodes, belongsToStudio(element) else { return }
+        guard belongsToStudio(element) else { return }
+        guard depth <= Self.maximumDepth, nodes.count < Self.maximumNodes else { isComplete = false; return }
         try checkTime()
         var result: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(element, Self.attributes as CFArray, [], &result) == .success,
-              let values = result as? [AnyObject], values.count == Self.attributes.count else { return }
+              let values = result as? [AnyObject], values.count == Self.attributes.count else { isComplete = false; return }
         elements.append(element)
         nodes.append(UINode(
             handle: elements.count - 1, depth: depth, role: values[0] as? String ?? "",
             identifier: values[1] as? String, title: values[2] as? String, value: Self.string(values[3]),
             label: values[4] as? String, url: (values[5] as? URL)?.absoluteString ?? values[5] as? String,
-            enabled: values[6] as? Bool ?? true, selected: values[7] as? Bool ?? false, focused: values[8] as? Bool ?? false))
-        for child in values[9] as? [AXUIElement] ?? [] { try visit(child, depth + 1, &nodes) }
+            enabled: values[6] as? Bool ?? true, selected: values[7] as? Bool ?? false, focused: values[8] as? Bool ?? false,
+            visible: values[9] as? Bool ?? true))
+        for child in values[10] as? [AXUIElement] ?? [] { try visit(child, depth + 1, &nodes) }
     }
 
     private func element(_ handle: Int) -> AXUIElement? {
@@ -143,7 +185,17 @@ final class Studio: StudioScreen {
         (value as? String) ?? (value as? NSNumber)?.stringValue
     }
 
+    /// Apple documents `cannotComplete` as "no answer in time", not as a failure: Studio may still carry the action out.
+    private func confirm(_ result: AXError) throws -> Bool {
+        if result == .cannotComplete {
+            throw HelperError("unconfirmed", "xTool Studio did not confirm the change, and it may still happen. Check the project before retrying.")
+        }
+        if result == .success { settle() }
+        return result == .success
+    }
+
     private func checkTime() throws {
+        try checkAllowed()
         if Date() >= deadline { throw HelperError("timeout", "xTool Studio took too long to answer. Check its current state before retrying.") }
     }
 

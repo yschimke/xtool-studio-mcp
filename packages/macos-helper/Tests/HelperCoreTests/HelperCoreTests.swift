@@ -7,6 +7,8 @@ private let path = "/Users/me/My tag.xs"
 private final class FakeStudio: StudioScreen {
     var isFrontmost = true
     var isMain = true
+    var isComplete = true
+    var webAreaVisible = true
     var url = "atomm://renderer/editor/?type=localClient&path=%2FUsers%2Fme%2FMy+tag.xs"
     var extra: [UINode] = []
     var actions: [String] = []
@@ -19,8 +21,9 @@ private final class FakeStudio: StudioScreen {
     func readWindows() -> [UIWindow] {
         var list = [
             UINode(handle: 0, depth: 0, role: "AXWindow", title: "xTool Studio"),
-            UINode(handle: 0, depth: 1, role: "AXWebArea", title: "My tag - xTool Studio", url: url, focused: webAreaFocused),
+            UINode(handle: 0, depth: 1, role: "AXWebArea", title: "My tag - xTool Studio", url: url, focused: webAreaFocused, visible: webAreaVisible),
             UINode(handle: 0, depth: 2, role: "AXStaticText", value: "M2"),
+            UINode(handle: 0, depth: 2, role: "AXImage", label: "wifi"),
             UINode(handle: 0, depth: 2, role: "AXStaticText", value: "Connected"),
             UINode(handle: 0, depth: 2, role: "AXStaticText", value: "85%"),
             UINode(handle: 0, depth: 2, role: "AXButton", identifier: "preview", title: "Preview"),
@@ -36,13 +39,13 @@ private final class FakeStudio: StudioScreen {
             UINode(handle: 0, depth: 4, role: "AXStaticText", value: "Object List"),
             UINode(handle: 0, depth: 4, role: "AXStaticText", value: "Outline")
         ]
-        list.remove(at: 14) // Keep the object list out of the layer row above.
-        list[14].depth = 5; list[15].depth = 5
-        list.insert(UINode(handle: 0, depth: 2, role: "AXGroup"), at: 14)
+        list.remove(at: 15) // Keep the object list out of the layer row above.
+        list[15].depth = 5; list[16].depth = 5
+        list.insert(UINode(handle: 0, depth: 2, role: "AXGroup"), at: 15)
         list += menu + extra
         for index in list.indices { list[index].handle = index }
         nodes = list
-        return [UIWindow(nodes: list, isMain: isMain)]
+        return [UIWindow(nodes: list, isMain: isMain, isComplete: isComplete)]
     }
 
     func supports(_ action: String, on handle: Int) -> Bool { true }
@@ -131,6 +134,16 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(studio.actions, ["AXPress AXButton Preview"])
     }
 
+    func testRefusesHiddenTabsAndIncompleteReadings() throws {
+        studio.webAreaVisible = false
+        XCTAssertEqual(try run(.openPreview(path: path)), "project_not_active")
+        studio.webAreaVisible = true
+        studio.isComplete = false
+        XCTAssertThrowsError(try run(.openPreview(path: path))) { XCTAssertEqual(($0 as? HelperError)?.code, "incomplete") }
+        XCTAssertNoThrow(try StudioCommands(screen: studio).run(.snapshot, processId: 7))
+        XCTAssertEqual(studio.actions, [])
+    }
+
     func testStopsWhenAControlIsAmbiguous() throws {
         studio.extra = [UINode(handle: 0, depth: 2, role: "AXButton", title: "Preview")]
         XCTAssertEqual(try run(.openPreview(path: path)), "ambiguous")
@@ -193,7 +206,9 @@ final class ConnectionTests: XCTestCase {
         XCTAssertEqual(approvals.check(afterExec), .denied)
         approvals.isOn = false
         XCTAssertEqual(approvals.check(first), .denied)
+        XCTAssertFalse(approvals.isAllowed(first))
         approvals.isOn = true
+        XCTAssertFalse(approvals.isAllowed(first))
         XCTAssertEqual(approvals.check(first), .ask)
     }
 

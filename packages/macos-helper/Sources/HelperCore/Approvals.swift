@@ -33,6 +33,12 @@ public final class Approvals {
         return .ask
     }
 
+    /// Looks without starting a question, for checks while a command is running.
+    public func isAllowed(_ client: ClientProcess) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return on && answers[client] == true
+    }
+
     public func answer(_ client: ClientProcess, allow: Bool) {
         lock.lock(); defer { lock.unlock() }
         if asking == client { asking = nil }
