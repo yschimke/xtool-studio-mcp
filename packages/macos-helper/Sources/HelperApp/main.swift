@@ -20,6 +20,7 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             try server.start()
             self.server = server
+            if !AXIsProcessTrusted() { showSetUp() }
         } catch {
             let problem = error as? HelperError
             if problem?.code != "already_running" {
@@ -31,6 +32,32 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             NSApp.terminate(nil)
         }
+    }
+
+    /// Opening the app again is the way in when its menu bar icon is hidden.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        showSetUp()
+        return false
+    }
+
+    private func showSetUp() { RunLoop.main.perform { [self] in presentSetUp() } }
+
+    private func presentSetUp() {
+        guard NSApp.modalWindow == nil else { return }
+        let trusted = AXIsProcessTrusted()
+        let alert = NSAlert()
+        alert.messageText = trusted ? "xTool MCP Helper is ready" : "xTool MCP Helper needs Accessibility access"
+        alert.informativeText = trusted
+            ? "Accessibility access is on. The helper runs from its icon in the menu bar."
+            : "It uses this only to read and edit projects in xTool Studio, and has no command that starts a laser job. macOS will ask you to turn it on in System Settings."
+        if trusted {
+            alert.addButton(withTitle: "OK")
+        } else {
+            alert.addButton(withTitle: "Set Up Access…")
+            alert.addButton(withTitle: "Not Now")
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn, !trusted { setUpAccess() }
     }
 
     func applicationWillTerminate(_ notification: Notification) { server?.stop() }

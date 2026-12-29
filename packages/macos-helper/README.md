@@ -23,7 +23,8 @@ Requires macOS 13 or later and Xcode or its command line tools.
 ```
 
 1. Move `build/xTool MCP Helper.app` to `/Applications` or `~/Applications` and open it.
-2. Click its icon in the menu bar, choose **Set Up Access…**, and turn on **xTool MCP Helper** under Accessibility.
+2. Choose **Set Up Access…** and turn on **xTool MCP Helper** under Accessibility.
+   If you closed that window, open the app again or use its menu bar icon.
 3. Use a Studio tool from your AI tool. The helper asks whether to allow that program. Choose **Allow**, then try again.
 
 If you had turned on Accessibility for the app running the server, you can turn it off.

@@ -6,7 +6,8 @@ cd "$(dirname "$0")"
 swift build -c release --product HelperApp
 app="build/xTool MCP Helper.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp Icon/AppIcon.icns "$app/Contents/Resources/"
 cp Info.plist "$app/Contents/Info.plist"
 cp "$(swift build -c release --show-bin-path)/HelperApp" "$app/Contents/MacOS/xTool MCP Helper"
 # The hardened runtime stops other programs loading code into the helper to borrow its permission.
