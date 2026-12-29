@@ -82,6 +82,10 @@ codex mcp add xtool-studio --env "XTOOL_DXF_PYTHON=$(command -v python3)" -- "$(
 codex mcp get xtool-studio
 ```
 
+macOS 上建议先构建并安装 [xTool MCP Helper](packages/macos-helper/README.md)。它是一个小型菜单栏应用，单独持有辅助功能权限，只接受固定的几条命令，并且只操作 xTool Studio。这样运行 AI 工具的应用就不需要该权限。安装后服务器会自动使用它。未安装时采用下面的方式。
+
+On macOS, consider building and installing [xTool MCP Helper](packages/macos-helper/README.md) first. It is a small menu bar app that holds the Accessibility permission itself, accepts a short fixed list of commands, and acts only on xTool Studio, so the app running your AI tool does not need the permission. The server uses it automatically once it is installed. Without it, the server works as described below, and **the permission you grant lets that app control every other app on your Mac**.
+
 macOS 上的桌面查询和编辑通过系统辅助功能接口运行。按系统提示，允许启动 MCP 的应用控制「系统事件」，并在「系统设置 → 隐私与安全性 → 辅助功能」授予权限。实时编辑依赖 Studio 公开的控件，找不到目标工程或控件时会返回未确认状态。
 
 On macOS, desktop inspection and editing use the system accessibility interface. If prompted, allow the app hosting the MCP server to control System Events and grant Accessibility access in System Settings under Privacy & Security. Live editing depends on which controls Studio exposes. The server reports when it cannot identify the project or control.

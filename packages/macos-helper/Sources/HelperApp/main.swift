@@ -1,0 +1,195 @@
+import AppKit
+import ApplicationServices
+import HelperCore
+
+final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let approvals = Approvals()
+    private let work = DispatchQueue(label: "studio-commands")
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private var server: SocketServer?
+    private var lastAction = "No commands yet"
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        item.button?.image = NSImage(systemSymbolName: "scope", accessibilityDescription: "xTool MCP Helper")
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        item.menu = menu
+        let server = SocketServer(path: SocketServer.defaultPath) { [unowned self] in self.handle($0, from: $1) }
+        do {
+            try server.start()
+            self.server = server
+        } catch {
+            let problem = error as? HelperError
+            if problem?.code != "already_running" {
+                let alert = NSAlert()
+                alert.messageText = "xTool MCP Helper could not start"
+                alert.informativeText = problem?.message ?? error.localizedDescription
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+            NSApp.terminate(nil)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { server?.stop() }
+
+    // MARK: Requests
+
+    private func handle(_ data: Data, from client: ClientProcess) -> Data {
+        do {
+            let request = try RequestParser.parse(data)
+            try authorize(client)
+            let deadline = Date().addingTimeInterval(request.timeout)
+            return Reply.success(try work.sync {
+                guard Date() < deadline else { throw HelperError("busy", "The helper is still working on another command.") }
+                let result = try run(request.command, deadline)
+                let summary = request.command.summary
+                DispatchQueue.main.async { self.lastAction = summary }
+                return result
+            })
+        } catch let error as HelperError {
+            return Reply.failure(error)
+        } catch {
+            return Reply.failure(HelperError("internal", "The helper could not complete the command."))
+        }
+    }
+
+    private func authorize(_ client: ClientProcess) throws {
+        let waiting = HelperError("approval_required",
+            "xTool MCP Helper is asking on this Mac's screen whether to allow this connection. Ask the user to answer it, then try again.")
+        switch approvals.check(client) {
+        case .allowed: return
+        case .waiting: throw waiting
+        case .denied:
+            throw approvals.isOn
+                ? HelperError("not_allowed", "The user did not allow this connection in xTool MCP Helper. Do not work round this.")
+                : HelperError("turned_off", "Live control is turned off in the xTool MCP Helper menu. Only the user should turn it back on.")
+        case .ask:
+            DispatchQueue.main.async { self.ask(client) }
+            throw waiting
+        }
+    }
+
+    private func ask(_ client: ClientProcess) {
+        let description = ClientDescription(pid: client.pid)
+        let alert = NSAlert()
+        alert.messageText = "Allow control of xTool Studio?"
+        alert.informativeText = """
+            \(description.startedBy.map { "A program started by \($0)" } ?? "A program") wants to read and edit your open Studio projects. \
+            It cannot start a laser job through this helper.
+
+            Program: \(description.program)
+
+            If you allow it, this lasts until that program or the helper quits.
+            """
+        // The first button answers the Return key, so it is the safe one.
+        alert.addButton(withTitle: "Don’t Allow")
+        alert.addButton(withTitle: "Allow")
+        alert.addButton(withTitle: "Turn Off Live Control")
+        NSApp.activate(ignoringOtherApps: true)
+        let answer = alert.runModal()
+        approvals.answer(client, allow: answer == .alertSecondButtonReturn)
+        if answer == .alertThirdButtonReturn { approvals.isOn = false }
+    }
+
+    private func run(_ command: Command, _ deadline: Date) throws -> Any {
+        let studio = try Studio.running(deadline: deadline)
+        let trusted = AXIsProcessTrusted()
+        if command == .status {
+            guard let studio else { return ["running": false, "windows": [], "accessibilityGranted": trusted] as [String: Any] }
+            let windows = trusted ? try studio.readWindows() : []
+            return [
+                "running": true, "processId": studio.processId, "version": studio.version ?? NSNull(),
+                "windowsAvailable": trusted, "accessibilityGranted": trusted,
+                "windows": windows.map {
+                    ["processId": studio.processId, "title": $0.nodes.first?.title ?? NSNull(), "version": studio.version ?? NSNull()] as [String: Any]
+                }
+            ] as [String: Any]
+        }
+        guard trusted else {
+            throw HelperError("accessibility_required",
+                "xTool MCP Helper needs Accessibility access. Ask the user to choose Set Up Access in its menu bar menu. The app running the MCP server does not need it.")
+        }
+        guard let studio else {
+            if command == .snapshot { return [] as [Any] }
+            return "studio_not_running"
+        }
+        return try StudioCommands(screen: studio).run(command, processId: studio.processId)
+    }
+
+    // MARK: Menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let trusted = AXIsProcessTrusted()
+        note(menu, trusted ? "Accessibility access is on" : "Accessibility access is off")
+        if !trusted { add(menu, "Set Up Access…", #selector(setUpAccess)) }
+        note(menu, "Last: \(lastAction)")
+        menu.addItem(.separator())
+        add(menu, "Allow Live Control", #selector(toggle)).state = approvals.isOn ? .on : .off
+        add(menu, "Save Studio’s Control List…", #selector(saveControlList)).isEnabled = trusted
+        menu.addItem(.separator())
+        add(menu, "Quit xTool MCP Helper", #selector(quit))
+    }
+
+    private func note(_ menu: NSMenu, _ title: String) {
+        menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+    }
+
+    @discardableResult
+    private func add(_ menu: NSMenu, _ title: String, _ action: Selector) -> NSMenuItem {
+        let entry = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        entry.target = self
+        menu.addItem(entry)
+        return entry
+    }
+
+    /// The only place that shows the system's Accessibility prompt, and only when the user asks.
+    @objc private func setUpAccess() {
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+    }
+
+    @objc private func toggle() { approvals.isOn.toggle() }
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    /// Studio's labels change between versions. This lets a person attach what the helper sees to a bug report.
+    /// It is a menu choice, not a command, so clients cannot ask for it.
+    @objc private func saveControlList() {
+        let result = work.sync { () -> Result<String, Error> in
+            Result {
+                guard let studio = try Studio.running(deadline: Date().addingTimeInterval(20)) else {
+                    throw HelperError("studio_not_running", "Open xTool Studio first.")
+                }
+                return try studio.readWindows().enumerated().map { index, window in
+                    "Window \(index + 1), main: \(window.isMain)\n" + window.nodes.map { node in
+                        let details = [("id", node.identifier), ("title", node.title), ("value", node.value), ("label", node.label), ("url", node.url)]
+                            .compactMap { name, text in text.flatMap { $0.isEmpty ? nil : "\(name)=\(String(reflecting: String($0.prefix(200))))" } }
+                        let flags = [node.enabled ? nil : "disabled", node.selected ? "selected" : nil, node.focused ? "focused" : nil].compactMap { $0 }
+                        return String(repeating: "  ", count: node.depth) + ([node.role] + details + flags).joined(separator: " ")
+                    }.joined(separator: "\n")
+                }.joined(separator: "\n\n")
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        switch result {
+        case .success(let text):
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "studio-controls.txt"
+            panel.message = "The list includes your project names and file paths. Read it before sharing it."
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            do { try text.write(to: url, atomically: true, encoding: .utf8) } catch { NSAlert(error: error).runModal() }
+        case .failure(let error):
+            let alert = NSAlert()
+            alert.messageText = "Could not read xTool Studio"
+            alert.informativeText = (error as? HelperError)?.message ?? error.localizedDescription
+            alert.runModal()
+        }
+    }
+}
+
+let app = NSApplication.shared
+let helper = Helper()
+app.delegate = helper
+app.setActivationPolicy(.accessory)
+app.run()

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { runWithHelper } from "./helper.js";
 
 const execute = promisify(execFile);
 const bundleId = "com.makeblock.xtool-studio";
@@ -275,6 +276,9 @@ export type MacAction = "status" | "snapshot" | "preview" | "save" | "selectLaye
   | "selectObject" | "renameLayer" | "moveObject";
 
 export async function runMacStudio(action: MacAction, parameters: Record<string, unknown> = {}, timeout = 12000) {
+  const helped = await runWithHelper(action, parameters, timeout);
+  if (helped) return helped.result;
+  // No helper on this Mac: use System Events, which needs Accessibility access for the app running this server.
   try {
     const { stdout } = await execute("/usr/bin/osascript", [
       "-l", "JavaScript", "-e", automation, JSON.stringify({ ...parameters, action, bundleId })
