@@ -1,6 +1,6 @@
 /** What this server remembers about jobs, sheets and materials, in files beside the pairing. Nothing here talks to the laser. */
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { storeFolder, type M2Options } from "./m2-direct.js";
 import { allLines, boxOf, overlaps, reach, within, type Box, type Kind, type Operation, type Point, type Settings } from "./m2-job.js";
@@ -49,6 +49,64 @@ async function readJson<T>(path: string, missing: T): Promise<T> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return missing;
     throw new Error(`Could not read ${path}.`);
+  }
+}
+
+/** A lock is renewed every minute while it is held, so one this old was left behind, even if another program now has its process ID. */
+const lockMinutes = 10;
+const free = "free";
+
+/** Whether this lock was given up, or the program that made it has gone or stopped renewing it. */
+async function isFree(path: string): Promise<boolean> {
+  try {
+    const [owner, { mtimeMs }] = [await readFile(path, "utf8"), await stat(path)];
+    if (owner === free || Date.now() - mtimeMs > lockMinutes * 60_000) return true;
+    // An empty file is a lock that is being made or given up right now.
+    if (!owner) return false;
+    process.kill(parseInt(owner), 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+/**
+ * Run something that moves this laser or gives it a job, unless this or another server on this computer already is.
+ *
+ * Locks are numbered files, and the highest number is the one that counts. It is never deleted, only marked free, so two
+ * programs that find an old lock can't clear each other's new one: both try to make the next number, and one fails.
+ */
+export async function withLaserLock<Result>(host: string, options: M2Options, task: () => Promise<Result>): Promise<Result> {
+  const folder = storeFolder(options);
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  const prefix = `m2-busy-${host.replace(/[^\w.-]/g, "_")}.lock-`;
+  const pathOf = (number: number) => join(folder, `${prefix}${number}`);
+  const numbers = async () => (await readdir(folder)).filter(name => name.startsWith(prefix)).map(name => Number(name.slice(prefix.length)))
+    .filter(Number.isSafeInteger).sort((a, b) => b - a);
+  const busy = (number: number) =>
+    new Error(`The laser is already being given a job or photographed. Wait for that to end, then check with m2_status. If nothing is using it, delete ${pathOf(number)}.`);
+
+  const [last = 0] = await numbers();
+  if (last && !await isFree(pathOf(last))) throw busy(last);
+  const mine = last + 1;
+  await writeFile(pathOf(mine), String(process.pid), { flag: "wx", mode: 0o600 }).catch((error: NodeJS.ErrnoException) => {
+    throw error.code === "EEXIST" ? busy(mine) : error;
+  });
+  // Others may have come and gone since the first look, and tidied away the number just made.
+  const [highest = mine, ...older] = await numbers();
+  if (highest !== mine) {
+    await rm(pathOf(mine), { force: true });
+    throw busy(highest);
+  }
+  await Promise.all(older.map(number => rm(pathOf(number), { force: true })));
+
+  const renewal = setInterval(() => { const now = new Date(); utimes(pathOf(mine), now, now).catch(() => {}); }, 60_000);
+  renewal.unref();
+  try {
+    return await task();
+  } finally {
+    clearInterval(renewal);
+    await writeFile(pathOf(mine), free, { mode: 0o600 });
   }
 }
 

@@ -349,7 +349,8 @@ export function buildGcode(job: Operation[], calibration: Calibration, distance:
     }
     inLines = true;
     out.push("", `# blockConfig={"powerFactor": ${power / 1000}, "isVector": true} `);
-    for (let pass = 0; pass < settings.passes; pass++) for (const line of lines) {
+    // Every pass of a line comes before the next line, so a hole is finished before the outline around it is started.
+    for (const line of lines) for (let pass = 0; pass < settings.passes; pass++) {
       const [first, ...rest] = line.map(point => text(at(point)));
       travelTo(first!);
       rest.forEach((to, i) => out.push(`G1${to}${i ? "" : `S${power}${feed}`}`));
