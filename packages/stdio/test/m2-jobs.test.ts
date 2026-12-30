@@ -511,6 +511,9 @@ test("plans a labelled test grid, one setting per square", async () => {
   const planned = await planM2TestGrid({ ...place(), leftMm: 60, grid });
   assert.equal(planned.legend.length, 6);
   assert.equal(planned.steps.length, 7);
+  assert.match(planned.warnings!.join(), /only been tried with solid rectangles/);
+  const tried = await planM2TestGrid({ ...place(), leftMm: 60, grid: { ...grid, powers: [20, 60], speeds: [240], label: undefined } });
+  assert.equal(tried.warnings, undefined);
   assert.deepEqual(planned.legend[4], { row: 2, column: 2, powerPercent: 20, speedMmS: 200 });
 });
 

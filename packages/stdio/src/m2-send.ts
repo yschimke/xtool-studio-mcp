@@ -402,9 +402,15 @@ async function savePlan(unplaced: Operation[], { name, previewPath, leftMm, topM
     const { left, right } = boxOf(lines);
     return left < runUpMm(settings.speedMmS) || right > travel.x - runUpMm(settings.speedMmS);
   });
+  // The only engraving compared with Studio's on a real M2 was solid rectangles at this speed and spacing.
+  const untried = rows.some(({ lines, spacing, settings }) => {
+    const { left, right } = boxOf(lines);
+    return settings.speedMmS !== 240 || spacing !== 0.1 ||
+      lines.some(([a, b]) => Math.min(a![0], b![0]) > left + 0.01 || Math.max(a![0], b![0]) < right - 0.01);
+  });
   const warnings = [
     ...(used.some(area => overlaps(area, box)) ? ["This overlaps an area an earlier job used on this sheet. That is only right for a second step on the same piece."] : []),
-    ...(rows.length ? ["Engraving sent without xTool Studio hasn't been tried on a real M2. Try a small piece on scrap first."] : []),
+    ...(untried ? ["On a real M2, engraving without xTool Studio has only been tried with solid rectangles at 240 mm/s and 0.1 mm row spacing. Try a small piece on scrap first."] : []),
     ...(shortRunUp ? ["There isn't room beside the design for the head to reach full speed, so its edges may burn darker. Move it inwards or use a lower speed."] : [])
   ];
   return {

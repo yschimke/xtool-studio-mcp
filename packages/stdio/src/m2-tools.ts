@@ -61,7 +61,7 @@ export function registerM2JobTools(server: McpServer, options: M2Options = {}): 
   if (process.env.XTOOL_M2_JOBS !== "1") return;
 
   server.registerTool("m2_plan_job", {
-    description: "Plan a job for an xTool M2 with the 20W blue laser, and save a picture of where it lands on the bed. Each layer engraves, scores or cuts one SVG, photo or line of text; engraving always runs first and cutting last. " + showFirst + " Place small jobs near a corner or edge of the sheet, not its middle; m2_find_spot suggests where. Look for settings with m2_material_settings first. Engraving photos and filled shapes hasn't been tried on a real M2, so start with a small piece. Can't print in color; use xTool Studio for that.",
+    description: "Plan a job for an xTool M2 with the 20W blue laser, and save a picture of where it lands on the bed. Each layer engraves, scores or cuts one SVG, photo or line of text; engraving always runs first and cutting last. " + showFirst + " Place small jobs near a corner or edge of the sheet, not its middle; m2_find_spot suggests where. Look for settings with m2_material_settings first. On a real M2, engraving has only been tried with solid rectangles at 240 mm/s and 0.1 mm row spacing, so start anything else with a small piece. Can't print in color; use xTool Studio for that.",
     inputSchema: {
       name: z.string().min(1).max(100),
       layers: z.array(z.object({

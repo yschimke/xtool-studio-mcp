@@ -2,8 +2,9 @@
  * Turns lines on the bed into a job for an xTool M2 with the 20W blue laser. Nothing here talks to the laser.
  *
  * Every command for cutting and scoring comes from a real 20W cut. Every command for engraving comes from one job xTool
- * Studio made (1.11.9, filled squares at 240 mm/s). What isn't understood in it is copied and marked so. Engraving sent
- * this way hasn't been tried on a real M2, and neither job shows how Studio mixes engraving with cutting.
+ * Studio made (1.11.9, filled squares at 240 mm/s). What isn't understood in it is copied and marked so. The same
+ * squares sent this way came out like Studio's on a real M2. Photos, other shapes, speeds and spacings haven't been tried,
+ * and neither job shows how Studio mixes engraving with cutting.
  * The 10W and 40W heads, the rotary tool and the riser use other settings and aren't supported.
  */
 import svgpath from "svgpath";
