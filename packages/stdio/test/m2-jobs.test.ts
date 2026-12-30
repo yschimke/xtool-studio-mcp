@@ -540,42 +540,54 @@ test("gives the laser one job at a time", async () => {
     assert.equal(m2.requests.filter(r => r.url === "/v1/project/process/parameter").length, 1);
     assert.ok(!m2.requests.some(r => JSON.stringify(r).includes("CANCEL")), "the refused call leaves the other's job alone");
     assert.match(m2.laser.file.toString(), loaded ? /S200F4800/ : /S1000F480/);
-    assert.ok(!(await readdir(join(m2.options.storePath, ".."))).some(name => name.includes(".lock")));
   } finally {
     await m2.stop();
   }
 });
 
-test("respects another server's lock, and clears one left behind", async () => {
+test("respects another server's lock, and takes over one left behind", async () => {
   const folder = await mkdtemp(join(dir, "lock-"));
   const options = { storePath: join(folder, "m2.json") };
-  const path = join(folder, "m2-busy-10.0.0.1.lock");
+  const path = (number: number) => join(folder, `m2-busy-10.0.0.1.lock-${number}`);
   const run = () => withLaserLock("10.0.0.1", options, async () => "ran");
   // The parent process is another live program.
-  await writeFile(path, String(process.ppid));
+  await writeFile(path(1), String(process.ppid));
   await assert.rejects(run(), /already being given a job/);
   assert.equal(await withLaserLock("10.0.0.2", options, async () => "ran"), "ran");
   const old = new Date(Date.now() - 11 * 60_000);
-  await utimes(path, old, old);
+  await utimes(path(1), old, old);
   assert.equal(await run(), "ran");
-  const gone = execFileSync(process.execPath, ["-p", "process.pid"]);
-  await writeFile(path, gone);
   assert.equal(await run(), "ran");
-  // One that ended while it was clearing another's lock.
-  await writeFile(path, gone);
-  await writeFile(`${path}.clearing`, gone);
-  assert.equal(await run(), "ran");
-  // A lock that someone else has taken over is theirs to remove.
-  await withLaserLock("10.0.0.1", options, () => writeFile(path, `${process.ppid} other`));
-  assert.equal(await readFile(path, "utf8"), `${process.ppid} other`);
-  await rm(path);
   await assert.rejects(withLaserLock("10.0.0.1", options, async () => { throw new Error("failed inside"); }), /failed inside/);
-  assert.deepEqual(await readdir(folder), []);
+  assert.equal(await run(), "ran");
+  assert.deepEqual((await readdir(folder)).filter(name => name.includes("10.0.0.1")), ["m2-busy-10.0.0.1.lock-5"]);
+});
+
+test("never runs two at once, however many find the same abandoned lock", async () => {
+  const gone = execFileSync(process.execPath, ["-p", "process.pid"]);
+  let ran = 0;
+  for (let round = 0; round < 40; round++) {
+    const folder = await mkdtemp(join(dir, "race-"));
+    await writeFile(join(folder, "m2-busy-10.0.0.1.lock-1"), gone);
+    let running = 0;
+    await Promise.allSettled(Array.from({ length: 20 }, async (_, i) => {
+      await new Promise(resolve => setTimeout(resolve, i % 4));
+      await withLaserLock("10.0.0.1", { storePath: join(folder, "m2.json") }, async () => {
+        ran++;
+        assert.equal(++running, 1);
+        await new Promise(resolve => setTimeout(resolve, round % 3));
+        assert.equal(running--, 1);
+      });
+    })).then(results => results.forEach(result => {
+      if (result.status === "rejected") assert.match(String(result.reason), /already being given a job/);
+    }));
+  }
+  assert.ok(ran >= 40, String(ran));
 });
 
 test("renews a lock for as long as it is held", async t => {
   const folder = await mkdtemp(join(dir, "renew-"));
-  const path = join(folder, "m2-busy-10.0.0.1.lock");
+  const path = join(folder, "m2-busy-10.0.0.1.lock-1");
   t.mock.timers.enable({ apis: ["setInterval"] });
   await withLaserLock("10.0.0.1", { storePath: join(folder, "m2.json") }, async () => {
     const old = new Date(Date.now() - 11 * 60_000);
