@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -558,10 +558,34 @@ test("respects another server's lock, and clears one left behind", async () => {
   const old = new Date(Date.now() - 11 * 60_000);
   await utimes(path, old, old);
   assert.equal(await run(), "ran");
-  await writeFile(path, execFileSync(process.execPath, ["-p", "process.pid"]));
+  const gone = execFileSync(process.execPath, ["-p", "process.pid"]);
+  await writeFile(path, gone);
   assert.equal(await run(), "ran");
+  // One that ended while it was clearing another's lock.
+  await writeFile(path, gone);
+  await writeFile(`${path}.clearing`, gone);
+  assert.equal(await run(), "ran");
+  // A lock that someone else has taken over is theirs to remove.
+  await withLaserLock("10.0.0.1", options, () => writeFile(path, `${process.ppid} other`));
+  assert.equal(await readFile(path, "utf8"), `${process.ppid} other`);
+  await rm(path);
   await assert.rejects(withLaserLock("10.0.0.1", options, async () => { throw new Error("failed inside"); }), /failed inside/);
   assert.deepEqual(await readdir(folder), []);
+});
+
+test("renews a lock for as long as it is held", async t => {
+  const folder = await mkdtemp(join(dir, "renew-"));
+  const path = join(folder, "m2-busy-10.0.0.1.lock");
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  await withLaserLock("10.0.0.1", { storePath: join(folder, "m2.json") }, async () => {
+    const old = new Date(Date.now() - 11 * 60_000);
+    await utimes(path, old, old);
+    t.mock.timers.tick(60_000);
+    for (let tries = 0; (await stat(path)).mtimeMs < Date.now() - 60_000; tries++) {
+      assert.ok(tries < 100, "not renewed");
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  });
 });
 
 test("follows a job to its end, remembers it, and can plan it again", async () => {

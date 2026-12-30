@@ -1,6 +1,6 @@
 /** What this server remembers about jobs, sheets and materials, in files beside the pairing. Nothing here talks to the laser. */
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { storeFolder, type M2Options } from "./m2-direct.js";
 import { allLines, boxOf, overlaps, reach, within, type Box, type Kind, type Operation, type Point, type Settings } from "./m2-job.js";
@@ -52,13 +52,13 @@ async function readJson<T>(path: string, missing: T): Promise<T> {
   }
 }
 
-/** Longer than loading a job or photographing one can take. */
+/** A lock is renewed every minute while it is held, so one this old was left behind, even if another program now has its process ID. */
 const lockMinutes = 10;
 
-/** If the program that made this lock has gone, or has held it for longer than it could need. */
+/** If the program that made this lock has gone, or has stopped renewing it. */
 async function isStale(path: string): Promise<boolean> {
   try {
-    const [pid, { mtimeMs }] = [Number(await readFile(path, "utf8")), await stat(path)];
+    const [pid, { mtimeMs }] = [parseInt(await readFile(path, "utf8")), await stat(path)];
     if (Date.now() - mtimeMs > lockMinutes * 60_000) return true;
     // An empty file is a lock that is being made right now.
     if (!pid) return false;
@@ -74,25 +74,37 @@ export async function withLaserLock<Result>(host: string, options: M2Options, ta
   const folder = storeFolder(options);
   await mkdir(folder, { recursive: true, mode: 0o700 });
   const path = join(folder, `m2-busy-${host.replace(/[^\w.-]/g, "_")}.lock`);
-  const make = (file: string) => writeFile(file, String(process.pid), { flag: "wx", mode: 0o600 }).then(() => true, (error: NodeJS.ErrnoException) => {
+  const owner = `${process.pid} ${randomUUID()}`;
+  const make = (file: string) => writeFile(file, owner, { flag: "wx", mode: 0o600 }).then(() => true, (error: NodeJS.ErrnoException) => {
     if (error.code === "EEXIST") return false;
     throw error;
   });
   let locked = await make(path);
   // Only one program at a time may clear an old lock, or a second could clear the first one's new lock.
-  if (!locked && await isStale(path) && await make(`${path}.clearing`)) {
-    try {
-      if (await isStale(path)) await rm(path, { force: true });
-      locked = await make(path);
-    } finally {
-      await rm(`${path}.clearing`, { force: true });
+  const clearing = `${path}.clearing`;
+  if (!locked && await isStale(path)) {
+    let guarded = await make(clearing);
+    if (!guarded && await isStale(clearing)) {
+      await rm(clearing, { force: true });
+      guarded = await make(clearing);
+    }
+    if (guarded) {
+      try {
+        if (await isStale(path)) await rm(path, { force: true });
+        locked = await make(path);
+      } finally {
+        await rm(clearing, { force: true });
+      }
     }
   }
-  if (!locked) throw new Error(`The laser is already being given a job or photographed. Wait for that to end, then check with m2_status. If nothing is using it, delete ${path} and ${path}.clearing.`);
+  if (!locked) throw new Error(`The laser is already being given a job or photographed. Wait for that to end, then check with m2_status. If nothing is using it, delete ${path}.`);
+  const renewal = setInterval(() => { const now = new Date(); utimes(path, now, now).catch(() => {}); }, 60_000);
+  renewal.unref();
   try {
     return await task();
   } finally {
-    await rm(path, { force: true });
+    clearInterval(renewal);
+    if (await readFile(path, "utf8").catch(() => "") === owner) await rm(path, { force: true });
   }
 }
 
