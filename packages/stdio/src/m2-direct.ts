@@ -331,7 +331,11 @@ export async function readM2Status({ host }: { host?: string }, options: M2Optio
     const { readings, unavailable } = await laser.status();
     const lid = record(readings.lid).state;
     return {
-      host: target, mode: text(record(readings.running).state) ?? laser.mode ?? null, lidOpen: typeof lid === "boolean" ? lid : null, readAt: new Date().toISOString(), readings,
+      host: target,
+      mode: text(record(readings.running).state) ?? laser.mode ?? null,
+      lidOpen: typeof lid === "boolean" ? lid : null,
+      readAt: new Date().toISOString(),
+      readings,
       ...(Object.keys(unavailable).length ? { unavailable } : {})
     };
   } finally {

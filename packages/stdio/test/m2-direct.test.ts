@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
@@ -12,11 +12,16 @@ import { crc16, decodeFrames, encodeFrame, isLocalAddress, pairM2, readM2Status 
 type Request = { method: string; url: string; data: Record<string, unknown>; transactionId: number; sessionToken?: string };
 type Answer = { code: number; data?: unknown; message?: string } | "close" | undefined;
 
+// The fake laser needs a certificate, which OpenSSL makes for each run.
+const hasOpenssl = spawnSync("openssl", ["version"], { stdio: "ignore" }).status === 0;
+const skip = hasOpenssl ? false : "OpenSSL is not installed";
+
 let dir: string;
 const certificates: { key: Buffer; cert: Buffer }[] = [];
 
 before(async () => {
   dir = await mkdtemp(join(tmpdir(), "m2-direct-test-"));
+  if (!hasOpenssl) return;
   for (const name of ["one", "two"]) {
     const [key, cert] = [join(dir, `${name}.key`), join(dir, `${name}.crt`)];
     execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", `/CN=${name}`,
@@ -81,7 +86,7 @@ test("only private network addresses are accepted", () => {
   for (const host of ["8.8.8.8", "172.32.0.1", "example.com", "192.168.1.2/x", "192.168.1.999"]) assert.ok(!isLocalAddress(host), host);
 });
 
-test("pairs with a button press, then reads status, sending only reads", async () => {
+test("pairs with a button press, then reads status, sending only reads", { skip }, async () => {
   let polls = 0;
   const laser = await fakeLaser(({ url, data, sessionToken }) => {
     if (url === "/v1/user/parity") {
@@ -115,7 +120,7 @@ test("pairs with a button press, then reads status, sending only reads", async (
   }
 });
 
-test("keeps trying when another program interrupts pairing", async () => {
+test("keeps trying when another program interrupts pairing", { skip }, async () => {
   let attempts = 0;
   const laser = await fakeLaser(({ url }) => {
     if (url === "/v1/user/parity") return { code: 406 };
@@ -132,7 +137,7 @@ test("keeps trying when another program interrupts pairing", async () => {
   }
 });
 
-test("does not ask to pair during a job", async () => {
+test("does not ask to pair during a job", { skip }, async () => {
   const laser = await fakeLaser(() => ({ code: 0 }), { mode: "P_PROCESSING" });
   try {
     await assert.rejects(pairM2({ host: "127.0.0.1", waitSeconds: 10 }, { storePath: join(dir, "busy.json"), port: laser.port }), /busy/);
@@ -142,7 +147,7 @@ test("does not ask to pair during a job", async () => {
   }
 });
 
-test("sends nothing to a machine with a different certificate", async () => {
+test("sends nothing to a machine with a different certificate", { skip }, async () => {
   const storePath = join(dir, "pinned.json");
   const first = await fakeLaser(() => ({ code: 0, data: { token: "secret" } }));
   await pairM2({ host: "127.0.0.1", waitSeconds: 10 }, { storePath, port: first.port }).finally(first.stop);

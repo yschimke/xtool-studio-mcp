@@ -136,7 +136,7 @@ The response lists closed and open projects in `closed` and `remaining`. If the 
 | --- | --- | --- |
 | `studio_status` | 查看 Studio 窗口、进程和版本 | Report Studio windows, processes, and versions |
 | `studio_list_editors` | 查看工程标签和可读的画布、图层及选区 | List project tabs and available canvas, layer, and selection details |
-| `studio_device_status` | 读取 Studio 显示的设备连接状态 | Read the connection indicator shown by Studio |
+| `studio_device_status` | 读取 Studio 显示的设备连接状态。直接读取 M2 请用 `m2_status` | Read the connection indicator shown by Studio. To read an M2 itself, use `m2_status` |
 | `studio_open_project` | 打开 XS 或 XCS 并尝试按完整路径确认标签 | Open XS or XCS and check for a tab matching the full path |
 | `studio_close_project` | 在 Windows 按绝对路径关闭项目标签 | Close a project tab by absolute path on Windows |
 | `studio_close_all_projects` | 在 Windows 逐个关闭项目。默认停在保存提示，可显式传入 `onUnsaved: "discard"` 全部不保存 | Close project tabs on Windows. Stops at save prompts by default. Pass `onUnsaved: "discard"` to discard unsaved changes |

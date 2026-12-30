@@ -16,7 +16,7 @@ async function run(task: () => Promise<Record<string, unknown>>) {
 
 export function registerM2Tools(server: McpServer, options: M2Options = {}): void {
   server.registerTool("m2_pair", {
-    description: "Pair this server with an xTool M2 over the network, without xTool Studio. Someone must press the button on the laser while this runs, so tell the user to stand by it and wait until they are ready before calling. Call only when the laser is idle. Pairing is needed once per laser and only allows reading status.",
+    description: "Pair this server with an xTool M2 over the network, without xTool Studio. Someone must press the button on the laser while this runs, so tell the user to stand by it and wait until they are ready before calling. Call only when the laser is idle. Pairing is needed once per laser. This server uses it only to read status.",
     inputSchema: {
       host,
       waitSeconds: z.number().int().min(10).max(300).default(50).describe("How long to wait for the button press."),
