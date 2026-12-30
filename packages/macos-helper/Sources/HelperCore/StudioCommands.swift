@@ -26,7 +26,7 @@ public struct StudioCommands {
     private static let shellAddress = "atomm://renderer/shell"
     private static let editorAddress = "atomm://renderer/editor/"
     private static let connections = [
-        "connected": "connected", "已连接": "connected", "disconnected": "disconnected", "not connected": "disconnected",
+        "ready": "connected", "connected": "connected", "已连接": "connected", "disconnected": "disconnected", "not connected": "disconnected",
         "未连接": "disconnected", "connecting": "connecting", "连接中": "connecting"
     ]
     private static let fields: [Command.Parameter: [String]] = [
@@ -121,8 +121,9 @@ public struct StudioCommands {
         guard matches.count == 1 else { return matches.isEmpty ? "project_not_found" : "ambiguous" }
         guard matches[0].isComplete else { throw Self.incomplete }
         if let question = Self.unsavedQuestion(windows) {
-            // An open question does not name its project, so with several open, answering it could lose another one's changes.
-            guard discard, documents(in: windows).count == 1 else { return "save_prompt_pending" }
+            // The question does not name its project. Studio shows the project it is asking about, which puts it last.
+            // Answering for any other project could lose changes the caller did not mean.
+            guard discard, documents(in: windows).last?.path == path else { return "save_prompt_pending" }
             return try press(Self.discardButtons(question)) == "invoked" ? "discarded" : "discard_control_unavailable"
         }
         guard try press(Self.closeControls(windows, title: matches[0].title)) == "invoked" else { return "close_control_unavailable" }

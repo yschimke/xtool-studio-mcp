@@ -57,7 +57,7 @@ function text(node) {
 }
 
 var connection = {
-  "connected": "connected", "已连接": "connected", "disconnected": "disconnected",
+  "ready": "connected", "connected": "connected", "已连接": "connected", "disconnected": "disconnected",
   "not connected": "disconnected", "未连接": "disconnected", "connecting": "connecting", "连接中": "connecting"
 };
 

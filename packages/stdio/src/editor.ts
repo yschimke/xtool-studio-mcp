@@ -604,6 +604,7 @@ const connectionStates = new Map([
   ["not connected", "disconnected"],
   ["disconnected", "disconnected"],
   ["connected", "connected"],
+  ["ready", "connected"],
   ["connecting", "connecting"],
   ["\u8fde\u63a5\u4e2d", "connecting"]
 ]);

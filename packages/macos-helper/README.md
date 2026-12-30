@@ -62,9 +62,9 @@ The question offers three choices:
 
 | Choice | Covers |
 | --- | --- |
-| Until this program quits | That one process |
-| For 24 hours | Every process with the same command line, including after a restart |
-| Until the helper quits | The same, with no time limit |
+| Allow until this program quits | That one process |
+| Allow for 24 hours | Every process with the same command line, including after a restart |
+| Allow until the helper quits | The same, with no time limit |
 
 The two longer choices let in any program on your account that runs the same file, whichever app starts it. They appear
 only when the server was started with the full path of its file. The helper keeps answers in memory and never writes them

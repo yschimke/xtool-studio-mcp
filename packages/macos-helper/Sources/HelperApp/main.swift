@@ -121,7 +121,7 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Program: \(description.program)\(description.script.map { "\nRunning: \($0)" } ?? "")
             """
         let choices = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26))
-        choices.addItems(withTitles: ["Until this program quits", "For 24 hours", "Until the helper quits"])
+        choices.addItems(withTitles: ["Allow until this program quits", "Allow for 24 hours", "Allow until the helper quits"])
         if description.commandLine != nil {
             alert.informativeText += """
                 \n

@@ -124,7 +124,9 @@ export function registerStudioTools(server: McpServer): void {
           status = targets.length ? "ambiguous_project" : "project_not_found";
         } else {
           while (remaining.length && (projectPath === undefined || !closed.length)) {
-            const target = projectPath === undefined ? remaining[0]! : targets[0]!;
+            // On macOS the project being shown comes last. An open save prompt is about that one, so it has to go first.
+            const following = process.platform === "darwin" ? remaining.at(-1)! : remaining[0]!;
+            const target = projectPath === undefined ? following : targets[0]!;
             if (performance.now() + 20000 >= deadline) {
               status = "partial";
               message = "Time budget reached. Call again to close the remaining tabs.";

@@ -21,7 +21,7 @@ private final class FakeStudio: StudioScreen {
     /// Text beside the open project's tab, and whether closing it makes Studio ask about unsaved changes.
     var tabTitles = ["Other", "My tag"]
     var hasUnsavedChanges = false
-    var otherTabOpen = true
+    var connection = "Connected"
     var prompt: [UINode] = []
     private var isClosed = false
     private var nodes: [UINode] = []
@@ -49,7 +49,7 @@ private final class FakeStudio: StudioScreen {
         return list + [
             node(2, "AXTextField", "4.5"),
             node(2, "AXStaticText", "M2"), UINode(handle: 0, depth: 2, role: "AXImage", label: "wifi"),
-            node(2, "AXStaticText", "Connected"), node(2, "AXStaticText", "85%"),
+            node(2, "AXStaticText", connection), node(2, "AXStaticText", "85%"),
             node(2, "AXHeading", "Outline"), node(3, "AXStaticText", "Outline"), node(2, "AXStaticText", "Output"),
             node(2, "AXStaticText", "Power"), node(2, "AXStaticText", "(%)"), node(2, "AXSlider"), node(3, "AXTextField", "40"),
             node(2, "AXStaticText", "Pass"), node(3, "AXTextField", "1"),
@@ -68,7 +68,7 @@ private final class FakeStudio: StudioScreen {
         list += [
             // Another open tab. Its controls stay readable while it is behind.
             UINode(handle: 0, depth: 1, role: "AXWebArea", title: "Other - xTool Studio",
-                   url: otherTabOpen ? "atomm://renderer/editor/?path=/Users/me/Other.xs&type=localClient" : "atomm://renderer/home"),
+                   url: "atomm://renderer/editor/?path=/Users/me/Other.xs&type=localClient"),
             node(2, "AXButton", "Preview", id: "preview")
         ]
         if !isClosed {
@@ -137,6 +137,14 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(canvas["selectedObjectNames"] as? [String], ["Outline"])
         XCTAssertTrue(JSONSerialization.isValidJSONObject(editors))
         XCTAssertEqual(studio.actions, [])
+    }
+
+    /// Studio 1.11.9 shows an idle, connected laser as "Ready".
+    func testReadyMeansConnected() throws {
+        studio.connection = "Ready"
+        let editors = try XCTUnwrap(StudioCommands(screen: studio).run(.snapshot, processId: 7) as? [[String: Any]])
+        XCTAssertEqual(editors[1]["connection"] as? String, "connected")
+        XCTAssertEqual(editors[1]["device"] as? String, "M2")
     }
 
     func testEditsPressOnlyTheIntendedControl() throws {
@@ -232,10 +240,9 @@ final class CommandTests: XCTestCase {
         studio.hasUnsavedChanges = true
         XCTAssertEqual(try run(.close(path: path, discard: false)), "save_prompt_pending")
         XCTAssertEqual(studio.actions, ["AXPress AXGroup close My tag"])
-        // With another project open, the question could be about either, so a later request does not answer it.
-        XCTAssertEqual(try run(.close(path: path, discard: true)), "save_prompt_pending")
+        // The question is about the project being shown, so a request for another one does not answer it.
+        XCTAssertEqual(try run(.close(path: "/Users/me/Other.xs", discard: true)), "save_prompt_pending")
         XCTAssertEqual(studio.actions.count, 1)
-        studio.otherTabOpen = false
         XCTAssertEqual(try run(.close(path: path, discard: false)), "save_prompt_pending")
         XCTAssertEqual(studio.actions.count, 1)
         XCTAssertEqual(try run(.close(path: path, discard: true)), "discarded")
