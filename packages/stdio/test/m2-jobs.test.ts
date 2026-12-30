@@ -359,6 +359,8 @@ test("reads transforms, inherited colors and scaled pages, and refuses what it c
     assert.throws(() => readSvg(svg(bad)), Error, bad);
   }
   assert.throws(() => readSvg('<svg width="10" height="10"/>'), /in mm/);
+  assert.throws(() => readSvg('<svg width="10mm" height="10mm"/>'), /viewBox/);
+  assert.throws(() => readSvg(svg('<rect width="10mm" height="5"/>')), /without units/);
   assert.throws(() => readSvg('<svg width="10mm" height="10mm" transform="scale(2)"/>'), /outermost/);
   assert.equal(readSvg(svg('<path style="display:none !important" d="M0 0h1"/>')).length, 0);
   assert.throws(() => order(Array.from({ length: 2001 }, (_, i): Point[] => [[i, 0], [i, 1]])), /too many lines/);
@@ -490,6 +492,16 @@ test("follows a job to its end, remembers it, and can plan it again", async () =
   } finally {
     await m2.stop();
   }
+});
+
+test("finds narrow gaps, from whichever corner", async () => {
+  const options = { storePath: join(dir, "spots", "m2.json") };
+  const sheet = { ...material, widthMm: 30, heightMm: 10, leftMm: 6, topMm: 16 };
+  const avoid = [{ leftMm: 0, topMm: 0, widthMm: 0.2, heightMm: 10 }, { leftMm: 10.7, topMm: 0, widthMm: 19.3, heightMm: 10 }];
+  const find = (more: object) => findSpot({ material: sheet, widthMm: 10, heightMm: 10, marginMm: 0, corner: "top-left", avoid, ...more }, options);
+  assert.deepEqual([(await find({})).leftMm, (await find({ corner: "bottom-right" })).leftMm], [6.2, 6.7]);
+  assert.equal((await find({ widthMm: 10.6 })).found, false);
+  assert.deepEqual(await find({ avoid: [], corner: "bottom-right", heightMm: 4 }), { found: true, leftMm: 26, topMm: 22, areasAvoided: 0 });
 });
 
 test("tells a stopped job from a finished one", async () => {

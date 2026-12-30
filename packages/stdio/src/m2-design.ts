@@ -45,8 +45,8 @@ export function normalizeColor(value: string | undefined): string | undefined {
 
 const number = (value: string | undefined, fallback = 0): number => {
   if (value === undefined) return fallback;
-  const match = value.trim().match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(?:px|mm)?$/i);
-  if (!match) throw new Error(`The SVG has a size this can't read: ${value}`);
+  const match = value.trim().match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(?:px)?$/i);
+  if (!match) throw new Error(`The SVG has a size this can't read: ${value}. Inside the drawing, use plain numbers without units.`);
   return Number(match[1]);
 };
 
@@ -116,9 +116,9 @@ export function readSvg(svg: string): Shape[] {
       if (a.transform) throw new Error("The SVG has a transform on its outermost element. Move it to a group inside.");
       if (scale !== undefined) throw new Error("The SVG has another SVG inside it. Flatten it first.");
       const [width, height] = [a.width, a.height].map(size => Number(size?.match(/^\s*([\d.]+)\s*mm\s*$/)?.[1]));
-      const box = a.viewBox?.trim().split(/[\s,]+/).map(Number) ?? [0, 0, width, height];
+      const box = a.viewBox?.trim().split(/[\s,]+/).map(Number) ?? [];
       if (!(width! > 0 && height! > 0) || box.length !== 4 || !box.every(n => Number.isFinite(n)) || !(box[2]! > 0 && box[3]! > 0)) {
-        throw new Error("The SVG needs a width and height in mm.");
+        throw new Error("The SVG needs a width and height in mm, and a viewBox.");
       }
       const [sx, sy] = [width! / box[2]!, height! / box[3]!];
       if (Math.abs(sx / sy - 1) > 0.001) throw new Error("The SVG's viewBox has a different shape from its width and height.");

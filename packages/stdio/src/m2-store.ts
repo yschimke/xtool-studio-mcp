@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { storeFolder, type M2Options } from "./m2-direct.js";
-import { allLines, boxOf, overlaps, reach, within, type Box, type Kind, type Operation, type Settings } from "./m2-job.js";
+import { allLines, boxOf, overlaps, reach, within, type Box, type Kind, type Operation, type Point, type Settings } from "./m2-job.js";
 
 export type Material = {
   name: string; thicknessMm: number; widthMm: number; heightMm: number;
@@ -118,10 +118,13 @@ export async function findSpot(
     right: Math.min(sheet.right - marginMm, reach.right), bottom: Math.min(sheet.bottom - marginMm, reach.bottom)
   };
   const [fromRight, fromBottom] = [corner.endsWith("right"), corner.startsWith("bottom")];
-  const steps = (size: number) => size < 0 ? [] : [...Array.from({ length: Math.floor(size) + 1 }, (_, i) => i), size];
-  for (const down of steps(inside.bottom - inside.top - heightMm)) for (const across of steps(inside.right - inside.left - widthMm)) {
-    const left = fromRight ? inside.right - widthMm - across : inside.left + across;
-    const top = fromBottom ? inside.bottom - heightMm - down : inside.top + down;
+  // The nearest free spot always touches the edge of the material or of a used area, so only those places need trying.
+  const places = (size: number, start: number, end: number, edges: Point[], fromEnd: boolean) =>
+    [...new Set([start, end - size, ...edges.flatMap(([low, high]) => [high, low - size])])]
+      .filter(at => at >= start && at + size <= end + 1e-9).sort((a, b) => fromEnd ? b - a : a - b);
+  const across = places(widthMm, inside.left, inside.right, used.map(({ left, right }) => [left, right]), fromRight);
+  const down = places(heightMm, inside.top, inside.bottom, used.map(({ top, bottom }) => [top, bottom]), fromBottom);
+  for (const top of down) for (const left of across) {
     const box = { left, top, right: left + widthMm, bottom: top + heightMm };
     if (within(box, inside) && !used.some(area => overlaps(area, box))) {
       return { found: true, leftMm: Number(left.toFixed(2)), topMm: Number(top.toFixed(2)), areasAvoided: used.length };
