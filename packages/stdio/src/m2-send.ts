@@ -535,7 +535,9 @@ export async function pauseM2Job({ host }: { host?: string }, options: M2Options
       state = await laser.state();
     }
     if (state === "WorkPlay") throw new Error("The laser accepted the pause but is still running. Open its lid to stop it.");
-    return { host: target, paused: !isOver(state), state, next: "Only a person at the laser can carry on, with its button. Or use m2_cancel_job." };
+    // "Moving" means the job has ended and the head is on its way back.
+    if (isOver(state) || state === "Moving") return { host: target, paused: false, state, note: "The job ended instead of pausing." };
+    return { host: target, paused: true, state, next: "Only a person at the laser can carry on, with its button. Or use m2_cancel_job." };
   });
 }
 

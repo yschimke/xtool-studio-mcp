@@ -99,7 +99,7 @@ export function registerM2JobTools(server: McpServer, options: M2Options = {}): 
     description: "Find the free spot nearest a corner of the material for something of a given size, avoiding what earlier jobs used on the same named sheet. Contacts nothing. It only knows about jobs this server loaded, so ask the user, or look at an m2_photo, for other holes and fixtures.",
     inputSchema: {
       material, widthMm: z.number().positive(), heightMm: z.number().positive(),
-      marginMm: z.number().min(0).max(50).default(3).describe("Space to leave from edges and used areas."),
+      marginMm: z.number().min(0).max(50).default(3).describe("Space to leave from edges and used areas. Use 5 or more when the positions were read off a photo, which can be 2 to 3 mm out."),
       corner: z.enum(["top-left", "top-right", "bottom-left", "bottom-right"]).default("top-left"),
       avoid: z.array(z.object({ leftMm: z.number(), topMm: z.number(), widthMm: z.number().positive(), heightMm: z.number().positive() })).max(100).default([])
         .describe("Other areas to avoid, measured from the material's top-left corner.")
