@@ -7,6 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
+import { PNG } from "pngjs";
 import { WebSocketServer, type WebSocket } from "ws";
 import { encodeFrame, encodePayload, pairM2, splitFrames } from "../src/m2-direct.js";
 import { fillRows, photoRows, placeJob, readLayers, readSvg, type Layer } from "../src/m2-design.js";
@@ -433,6 +434,20 @@ test("a photo burns in proportion to its darkness", () => {
   assert.ok(Math.abs(share(photoRows(image(0), 10, 0.1)) - 1) < 0.001);
   assert.ok(Math.abs(share(photoRows(image(191), 10, 0.1)) - 0.25) < 0.02);
   assert.ok(Math.abs(share(photoRows(image(191), 10, 0.1, true)) - 0.75) < 0.02);
+});
+
+test("reads PNG photos, but not ones too big for memory", async () => {
+  const png = PNG.sync.write(Object.assign(new PNG({ width: 20, height: 20 }), { data: Buffer.alloc(1600, 255).fill(Buffer.from([0, 0, 0, 255]), 0, 800) }));
+  const [good, huge] = [join(dir, "good.png"), join(dir, "huge.png")];
+  await writeFile(good, png);
+  const claimed = Buffer.from(png);
+  claimed.writeUInt32BE(20000, 16);
+  claimed.writeUInt32BE(20000, 20);
+  await writeFile(huge, claimed);
+  const read = (imagePath: string) => readLayers([{ kind: "engrave", imagePath, widthMm: 10, ...light }]);
+  const box = boxOf((await read(good)).job[0]!.lines);
+  assert.ok(Math.abs(box.right - 10) < 0.01 && Math.abs(box.bottom - 4.95) < 0.01);
+  await assert.rejects(read(huge), /million pixels/);
 });
 
 test("a mixed job engraves first and cuts last, with the beam off while speeding up", async () => {

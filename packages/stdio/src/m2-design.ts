@@ -314,6 +314,10 @@ async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promis
     if (layer.kind !== "engrave") throw new Error("Photos can only be engraved.");
     if (!layer.widthMm) throw new Error("A photo needs widthMm.");
     const file = await readLimited(layer.imagePath, /\.(png|jpg|jpeg)$/i, 20);
+    // A PNG's size is in its first bytes. A small file can hold a picture too big for memory.
+    if (/\.png$/i.test(layer.imagePath) && (file.length < 24 || file.readUInt32BE(16) * file.readUInt32BE(20) > 50_000_000)) {
+      throw new Error("The photo is damaged or has more than 50 million pixels. Make it smaller first.");
+    }
     const image = /\.png$/i.test(layer.imagePath) ? PNG.sync.read(file) : jpeg.decode(file, { useTArray: true, maxMemoryUsageInMB: 512 });
     return { lines: at(photoRows(image, layer.widthMm, spacing, layer.invert)), rows: true };
   }
