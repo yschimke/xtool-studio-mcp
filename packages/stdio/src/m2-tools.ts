@@ -170,9 +170,13 @@ export function registerM2JobTools(server: McpServer, options: M2Options = {}): 
   }, args => run(() => filmM2Job(args, options)));
 
   server.registerTool("m2_watch_job", {
-    description: "Follow the job loaded on a paired xTool M2 until it finishes, pauses or stops, or waitSeconds pass. Call it again while over is false, and tell the user when the job is done. The percentage is a guess from the estimated time, as the laser doesn't report progress. When a job finishes, closeUp says where it landed and whether the laser is idle with its lid closed, for taking close-up photos. It doesn't start or stop anything.",
-    inputSchema: { host, waitSeconds: z.number().int().min(0).max(600).default(45).describe("Keep this under the client's own time limit for tools.") },
-    annotations: { readOnlyHint: true, openWorldHint: true }
+    description: "Follow the job loaded on a paired xTool M2 until it finishes, pauses or stops, or waitSeconds pass. Call it again while over is false, and tell the user when the job is done. The percentage is a guess from the estimated time, as the laser doesn't report progress. When a job finishes, this MOVES the laser head over it, with the beam off, to take close-up photos, and returns their paths in closeUp; show them to the user. Before the job ends, tell the user to keep the lid closed and their hands out until then. The head stays still while the lid is open, and closeUp.why says so. It never starts or stops a job.",
+    inputSchema: {
+      host,
+      waitSeconds: z.number().int().min(0).max(600).default(45).describe("Keep this under the client's own time limit for tools. Close-ups can take up to 30 seconds more."),
+      closeUps: z.boolean().default(true).describe("Set to false to leave the head where it is and take no photos.")
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }
   }, (args, { _meta, sendNotification }) => run(() => watchM2Job(args, options, ({ percent, state }) => {
     const progressToken = _meta?.progressToken;
     if (progressToken === undefined) return;

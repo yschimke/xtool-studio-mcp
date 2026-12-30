@@ -6,18 +6,18 @@
  * was seen sending to an M2 with a 20W head.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type WebSocket from "ws";
 import {
-  encodePayload, M2Connection, openSocket, record, splitFrames, withPairedLaser, type M2Options, type PairedLaser
+  encodePayload, M2Connection, openSocket, record, splitFrames, storeFolder, withPairedLaser, type M2Options, type PairedLaser
 } from "./m2-direct.js";
 import { overlaySvg, readCamera, type Camera } from "./m2-camera.js";
 import { placeJob, readLayers, testGrid, type Grid, type Layer } from "./m2-design.js";
 import {
   allLines, bed, boxOf, buildGcode, checkGcode, checkSize, describeJob, estimateSeconds, headPosition, overlaps, peakEnergy, previewSvg,
-  readCalibration, runUpMm, travel, within, type Calibration, type Operation, type Point
+  readCalibration, runUpMm, travel, within, type Box, type Calibration, type Operation, type Point
 } from "./m2-job.js";
 import { markedArea, materialBox, openJob, readJob, saveJob, updateJob, usedAreas, type Job, type Material } from "./m2-store.js";
 import { toMp4, type VideoChunk } from "./mp4.js";
@@ -309,6 +309,12 @@ class JobConnection extends M2Connection {
     return { photo: await this.download(5, String(filename)), camera };
   }
 
+  /** A photo from the camera on the head, which sees only what is near the head. */
+  async closeUp(): Promise<Buffer> {
+    const { filename } = await this.act("photo", {}, { name: "near", lightType: "both", timeOut: 10000 });
+    return this.download(5, String(filename));
+  }
+
   /** Collect live video until `finished` returns true. */
   async film(finished: () => Promise<boolean>): Promise<VideoChunk[]> {
     const { host, port, id, fingerprint } = this.paired;
@@ -490,21 +496,66 @@ const isOver = (state: string) => /^(idle|sleep|finish)/i.test(state);
  * What close-up photos of a finished job need: where it landed, how high the surface is, and whether the head may move.
  * Whatever takes them must check again just before it moves, as someone may open the lid. This only reads.
  */
-async function closeUpOf(job: Job, laser: JobConnection) {
+/** Where the close-up camera's view is centred, from the head's position, and how much of the bed it sees. Measured on an M2. */
+const closeUpView = { fromHead: { x: 73, y: 10 }, x: 114, y: 152 };
+const closeUpOverlap = 20;
+const maxCloseUps = 6;
+
+/** Head positions that together show an area, and whether they show all of it. */
+export function closeUpSpots({ left, top, right, bottom }: Box): { spots: Point[]; all: boolean } {
+  const along = (from: number, to: number, axis: "x" | "y") => {
+    const view = closeUpView[axis];
+    const offset = closeUpView.fromHead[axis];
+    const count = Math.max(1, Math.ceil((to - from - closeUpOverlap) / (view - closeUpOverlap)));
+    return Array.from({ length: count }, (_, i) => {
+      const middle = count === 1 ? (from + to) / 2 : from + view / 2 + i * (to - from - view) / (count - 1);
+      return Number(Math.min(travel[axis], Math.max(0, middle - offset)).toFixed(3));
+    });
+  };
+  const [xs, ys] = [along(left, right, "x"), along(top, bottom, "y")];
+  const spots = ys.flatMap(y => xs.map((x): Point => [x, y]));
+  // The head can't go far enough left for the camera to see the bed's left edge.
+  const seen = left >= closeUpView.fromHead.x - closeUpView.x / 2;
+  return { spots: spots.slice(0, maxCloseUps), all: seen && spots.length <= maxCloseUps };
+}
+
+/** Photograph a finished job from the head's camera, with the beam off. Never moves the head while the lid is open. */
+async function closeUpOf(job: Job, laser: JobConnection, take: boolean, options: M2Options) {
   const { left, top, right, bottom } = markedArea(job);
   const about = { markedMm: { left, top, right, bottom }, ...(job.surfaceMm === undefined ? {} : { surfaceAboveBaseMm: job.surfaceMm }) };
+  const why = (error: unknown) => error instanceof Error ? error.message : String(error);
   // The head takes a few seconds to go back to its corner.
   for (let tries = 0; ; tries++) {
-    const problem = await laser.requireReady().then(() => undefined, error => error instanceof Error ? error.message : String(error));
-    if (!problem) return { ready: true, ...about };
+    const problem = await laser.requireReady().then(() => undefined, why);
+    if (!problem) break;
     if (tries === 20 || /lid|asleep/.test(problem)) return { ready: false, why: problem, ...about };
     await delay(500);
   }
+  if (!take) return { ready: true, ...about };
+  const { spots, all } = closeUpSpots(about.markedMm);
+  const photos: string[] = [];
+  let problem: string | undefined;
+  try {
+    const folder = join(storeFolder(options), "close-ups");
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    for (const spot of spots) {
+      await laser.requireReady();
+      await laser.moveTo(spot);
+      const path = join(folder, `${job.id}-${photos.length + 1}.jpg`);
+      await writeFile(path, await laser.closeUp());
+      photos.push(path);
+    }
+  } catch (error) {
+    problem = why(error);
+  }
+  // If someone has opened the lid, leave the head where it is.
+  await laser.requireReady().then(() => laser.moveTo([0, 0])).catch(error => { problem ??= why(error); });
+  return { ready: !problem, ...(problem ? { why: problem } : {}), ...about, photos, showsWholeArea: all && photos.length === spots.length };
 }
 
-/** Follow the last loaded job until it finishes, pauses or stops, or `waitSeconds` pass. Only reads. */
+/** Follow the last loaded job until it finishes, pauses or stops, or `waitSeconds` pass. Then take close-ups, unless told not to. */
 export async function watchM2Job(
-  { host, waitSeconds }: { host?: string; waitSeconds: number }, options: M2Options = {},
+  { host, waitSeconds, closeUps = true }: { host?: string; waitSeconds: number; closeUps?: boolean }, options: M2Options = {},
   report: (update: { percent: number; state: string }) => void = () => {}
 ) {
   return withPairedLaser(host, options, connect, async (laser, target) => {
@@ -537,7 +588,7 @@ export async function watchM2Job(
         await updateJob({ ...latest, outcome, endedAt: new Date(now).toISOString(), ...(tookSeconds ? { tookSeconds } : {}) }, options);
         return {
           ...about, over: true, outcome, ...(tookSeconds ? { tookSeconds } : {}),
-          ...(outcome === "finished" ? { closeUp: await closeUpOf(latest, laser) } : {})
+          ...(outcome === "finished" ? { closeUp: await closeUpOf(latest, laser, closeUps, options) } : {})
         };
       }
       const percent = latest?.startedAt ? Math.min(99, Math.round(100 * elapsedSeconds / latest.estimatedSeconds)) : 0;
