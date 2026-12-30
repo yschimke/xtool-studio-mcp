@@ -13,7 +13,7 @@ import { encodeFrame, encodePayload, pairM2, splitFrames } from "../src/m2-direc
 import { fillRows, photoRows, placeJob, readLayers, readSvg, type Layer } from "../src/m2-design.js";
 import { allLines, boxOf, buildGcode, checkGcode, checkSize, estimateSeconds, order, peakEnergy, type Operation, type Point } from "../src/m2-job.js";
 import { readCamera, toPhoto } from "../src/m2-camera.js";
-import { cancelM2Job, closeUpSpots, filmM2Job, loadM2Job, pauseM2Job, photoM2, planM2Job, planM2TestGrid, repeatM2Job, watchM2Job } from "../src/m2-send.js";
+import { cancelM2Job, closeUpM2Job, closeUpSpots, filmM2Job, loadM2Job, pauseM2Job, photoM2, planM2Job, planM2TestGrid, repeatM2Job, watchM2Job } from "../src/m2-send.js";
 import { findSpot, listJobs, listSettings, saveSettings } from "../src/m2-store.js";
 import { toMp4 } from "../src/mp4.js";
 
@@ -117,7 +117,7 @@ async function fakeM2(faults: Faults = {}) {
       case "/v1/user/ping": return { code: 0 };
       case "/v1/user/parity": return { code: 0, data: { token: "kept", sessionToken: "s" } };
       case "/v1/project/running/status": return { code: 0, data: { state: laser.state, motion_status: false, homing_status: false } };
-      case "/v1/project/process/statistics": return { code: 0, data: { count: String(laser.count), singleTime: 24 } };
+      case "/v1/project/process/statistics": return { code: 0, data: { count: String(laser.count), singleTime: 306 } };
       case "/v1/project/peripheral/lid": return { code: 0, data: { state: laser.lidOpen } };
       case "/v1/project/peripheral/pallet": return { code: 0, data: { raiseKit_connected: false } };
       case "/v1/project/laser-head/info": return { code: 0, data: { type: faults.head ?? "LASER_BLUE_20W", sn: "HEAD1" } };
@@ -526,17 +526,24 @@ test("follows a job to its end, remembers it, and can plan it again", async () =
     const { jobId } = await loadM2Job({ planId, ...spot }, m2.options);
     assert.equal((await watchM2Job({ waitSeconds: 0 }, m2.options)).over, false);
     m2.laser.state = "WorkPlay";
-    const running = await watchM2Job({ waitSeconds: 0 }, m2.options);
-    assert.deepEqual([running.over, running.jobId], [false, jobId]);
+    const running = await watchM2Job({ waitSeconds: 30 }, m2.options);
+    assert.deepEqual([running.over, running.jobId, "justStarted" in running], [false, jobId, true]);
+    assert.ok("expectedEndAt" in running && Date.parse(running.expectedEndAt!) > Date.now());
+    assert.ok(!("justStarted" in await watchM2Job({ waitSeconds: 0 }, m2.options)));
+    await assert.rejects(closeUpM2Job({}, m2.options), /isn't known to have finished/);
     assert.equal((await pauseM2Job({}, m2.options)).paused, true);
     assert.ok(!m2.requests.some(r => /START|RESUME/.test(JSON.stringify(r))));
     m2.laser.state = "Idle";
     m2.laser.count++;
     const done = await watchM2Job({ waitSeconds: 5 }, m2.options);
-    assert.deepEqual([done.over, "outcome" in done && done.outcome, "tookSeconds" in done && done.tookSeconds], [true, "finished", 24]);
+    assert.deepEqual([done.over, "outcome" in done && done.outcome], [true, "finished"]);
+    // Timed from what was seen, not from the laser's singleTime.
+    assert.ok("tookSeconds" in (await listJobs(m2.options))[0]! === "tookSeconds" in done);
+    assert.ok(!m2.requests.some(r => /camera/.test(r.url)), "finishing is reported before any photo");
     const [remembered] = await listJobs(m2.options);
-    const { photos, ...closeUp } = (done as { closeUp: { photos: string[] } }).closeUp;
-    assert.deepEqual(closeUp, { ready: true, markedMm: { left: 10, top: 20, right: 40, bottom: 40 }, surfaceAboveBaseMm: remembered!.surfaceMm, showsWholeArea: false });
+    const { photos, host: _, jobId: photographed, name: __, ...closeUp } = await closeUpM2Job({}, m2.options);
+    assert.equal(photographed, jobId);
+    assert.deepEqual(closeUp, { taken: true, markedMm: { left: 10, top: 20, right: 40, bottom: 40 }, surfaceAboveBaseMm: remembered!.surfaceMm, showsWholeArea: false });
     assert.deepEqual([photos.length, (await readFile(photos[0]!)).equals(picture)], [1, true]);
     assert.deepEqual(m2.laser.at, { x: 0, y: 0, z: 0 });
     assert.ok(Math.abs(remembered!.surfaceMm! - 3) < 1, String(remembered!.surfaceMm));
@@ -581,6 +588,25 @@ test("tells a stopped job from a finished one", async () => {
   }
 });
 
+test("times a job from the start and end it saw, and only then", async () => {
+  const m2 = await fakeM2();
+  try {
+    for (const watched of [true, false]) {
+      await loadM2Job({ planId: (await plan()).planId, ...spot }, m2.options);
+      if (watched) await watchM2Job({ waitSeconds: 0 }, m2.options);
+      m2.laser.state = "WorkPlay";
+      const started = await watchM2Job({ waitSeconds: 0 }, m2.options);
+      assert.equal("note" in started, !watched);
+      setTimeout(() => Object.assign(m2.laser, { state: "Idle", count: m2.laser.count + 1 }), 1500);
+      const done = await watchM2Job({ waitSeconds: 10 }, m2.options);
+      const took = "tookSeconds" in done ? done.tookSeconds : undefined;
+      if (watched) assert.ok(took! >= 1 && took! <= 3, String(took)); else assert.equal(took, undefined);
+    }
+  } finally {
+    await m2.stop();
+  }
+});
+
 test("says close-ups aren't possible when the lid is open", async () => {
   const m2 = await fakeM2();
   try {
@@ -590,10 +616,11 @@ test("says close-ups aren't possible when the lid is open", async () => {
     await watchM2Job({ waitSeconds: 0 }, m2.options);
     Object.assign(m2.laser, { state: "Idle", lidOpen: true, count: m2.laser.count + 1 });
     const before = m2.requests.length;
-    const { closeUp } = await watchM2Job({ waitSeconds: 0 }, m2.options) as { closeUp: { ready: boolean; why: string } };
+    assert.ok("next" in await watchM2Job({ waitSeconds: 0 }, m2.options));
+    const closeUp = await closeUpM2Job({}, m2.options);
     assert.ok(!m2.requests.slice(before).some(r => /absolute-move|camera/.test(JSON.stringify(r))));
-    assert.equal(closeUp.ready, false);
-    assert.match(closeUp.why, /lid is open/);
+    assert.equal(closeUp.taken, false);
+    assert.match(closeUp.why!, /lid is open/);
   } finally {
     await m2.stop();
   }
@@ -678,7 +705,7 @@ test("films a job from the button press until it ends", async () => {
   }
 });
 
-test("takes several close-ups of a large job, stops if the lid opens, and can be told not to", async () => {
+test("takes several close-ups of a large job, and stops if the lid opens", async () => {
   assert.deepEqual(closeUpSpots({ left: 85, top: 25, right: 123, bottom: 33 }), { spots: [[31, 19]], all: true });
   const wide = closeUpSpots({ left: 20, top: 10, right: 200, bottom: 200 });
   assert.deepEqual([wide.spots.length, wide.all], [4, true]);
@@ -686,23 +713,19 @@ test("takes several close-ups of a large job, stops if the lid opens, and can be
   assert.deepEqual([whole.spots.length, whole.all], [6, false]);
   assert.ok(whole.spots.every(([x, y]) => x >= 0 && x <= 426 && y >= 0 && y <= 320));
 
-  const finish = async (faults: Faults, closeUps?: boolean) => {
-    const m2 = await fakeM2(faults);
-    try {
-      await loadM2Job({ planId: (await plan()).planId, ...spot }, m2.options);
-      m2.laser.state = "WorkPlay";
-      await watchM2Job({ waitSeconds: 0 }, m2.options);
-      Object.assign(m2.laser, { state: "Idle", count: m2.laser.count + 1 });
-      const before = m2.requests.length;
-      const { closeUp } = await watchM2Job({ waitSeconds: 0, ...(closeUps === undefined ? {} : { closeUps }) }, m2.options) as { closeUp: { ready: boolean; why?: string; photos?: string[] } };
-      return { closeUp, moves: m2.requests.slice(before).filter(r => /absolute-move/.test(JSON.stringify(r))).length };
-    } finally {
-      await m2.stop();
-    }
-  };
-  const declined = await finish({}, false);
-  assert.deepEqual([declined.closeUp.ready, declined.closeUp.photos, declined.moves], [true, undefined, 0]);
-  const opened = await finish({ openLidAtPhoto: true });
-  assert.deepEqual([opened.closeUp.ready, opened.closeUp.photos?.length, opened.moves], [false, 1, 1]);
-  assert.match(opened.closeUp.why!, /lid is open/);
+  const m2 = await fakeM2({ openLidAtPhoto: true });
+  try {
+    await loadM2Job({ planId: (await plan()).planId, ...spot }, m2.options);
+    m2.laser.state = "WorkPlay";
+    await watchM2Job({ waitSeconds: 0 }, m2.options);
+    Object.assign(m2.laser, { state: "Idle", count: m2.laser.count + 1 });
+    await watchM2Job({ waitSeconds: 0 }, m2.options);
+    const before = m2.requests.length;
+    const opened = await closeUpM2Job({}, m2.options);
+    const moves = m2.requests.slice(before).filter(r => /absolute-move/.test(r.url)).length;
+    assert.deepEqual([opened.taken, opened.photos.length, moves], [false, 1, 1]);
+    assert.match(opened.why!, /lid is open/);
+  } finally {
+    await m2.stop();
+  }
 });

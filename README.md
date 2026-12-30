@@ -169,7 +169,8 @@ These tools don't use Studio. They send only read requests from a fixed list, so
 | `m2_material_settings` / `m2_save_material_settings` | 列出或保存已验证的材料参数 | List or save settings that worked |
 | `m2_job_history` / `m2_repeat_job` | 查看历史任务，或重新规划其中一个 | List past jobs, or plan one again |
 | `m2_load_job` | 移动激光头测量材料高度，然后将任务装载到 M2 等待。必须由现场人员按机器按钮启动 | Move the head to measure the material, then leave the job waiting on the M2. Someone at the laser starts it with its button |
-| `m2_watch_job` | 跟踪任务直到完成、暂停或停止，完成后移动激光头（不出光）拍摄近照 | Follow the job until it finishes, pauses or stops, then move the head with the beam off to take close-up photos |
+| `m2_watch_job` | 跟踪任务，在开始、完成、暂停或停止时立即返回 | Follow the job, and return as soon as it starts, finishes, pauses or stops |
+| `m2_close_ups` | 任务完成后移动激光头（不出光）拍摄近照 | After a job finishes, move the head with the beam off to take close-up photos |
 | `m2_photo` | 用顶部摄像头拍摄工作台，并可在照片上标出任务位置 | Photograph the bed, and optionally draw a planned job where it will land |
 | `m2_film_job` | 拍摄已装载的任务直到结束，保存为 MP4 | Film the loaded job until it ends, and save an MP4 |
 | `m2_pause_job` | 暂停任务，只能由现场人员在机器上继续 | Pause the job. Only someone at the laser can carry on |

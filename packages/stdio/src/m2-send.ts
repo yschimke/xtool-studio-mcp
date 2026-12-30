@@ -19,7 +19,7 @@ import {
   allLines, bed, boxOf, buildGcode, checkGcode, checkSize, describeJob, estimateSeconds, headPosition, overlaps, peakEnergy, previewSvg,
   readCalibration, runUpMm, travel, within, type Box, type Calibration, type Operation, type Point
 } from "./m2-job.js";
-import { markedArea, materialBox, openJob, readJob, saveJob, updateJob, usedAreas, type Job, type Material } from "./m2-store.js";
+import { listJobs, markedArea, materialBox, openJob, readJob, saveJob, updateJob, usedAreas, type Job, type Material } from "./m2-store.js";
 import { toMp4, type VideoChunk } from "./mp4.js";
 
 const actions = {
@@ -288,15 +288,12 @@ class JobConnection extends M2Connection {
     await this.act("control", {}, { action: "PAUSE" });
   }
 
-  private async counter(name: "count" | "singleTime"): Promise<number | undefined> {
+  /** How many jobs the laser has ever finished. Its singleTime beside this is not the last job's time: it gave 306 for one of 109 seconds. */
+  async jobsDone(): Promise<number | undefined> {
     const { code, data } = await this.read("statistics");
-    const value = Number(data[name] ?? NaN);
+    const value = Number(data.count ?? NaN);
     return code === 0 && Number.isFinite(value) ? value : undefined;
   }
-
-  /** How many jobs the laser has ever finished. */
-  jobsDone = () => this.counter("count");
-  lastJobSeconds = () => this.counter("singleTime");
 
   /** A photo of the whole bed, and where bed positions fall in it. */
   async photo(): Promise<{ photo: Buffer; camera: Camera }> {
@@ -522,7 +519,7 @@ export function closeUpSpots({ left, top, right, bottom }: Box): { spots: Point[
 }
 
 /** Photograph a finished job from the head's camera, with the beam off. Never moves the head while the lid is open. */
-async function closeUpOf(job: Job, laser: JobConnection, take: boolean, options: M2Options) {
+async function closeUpOf(job: Job, laser: JobConnection, options: M2Options) {
   const { left, top, right, bottom } = markedArea(job);
   const about = { markedMm: { left, top, right, bottom }, ...(job.surfaceMm === undefined ? {} : { surfaceAboveBaseMm: job.surfaceMm }) };
   const why = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -530,10 +527,9 @@ async function closeUpOf(job: Job, laser: JobConnection, take: boolean, options:
   for (let tries = 0; ; tries++) {
     const problem = await laser.requireReady().then(() => undefined, why);
     if (!problem) break;
-    if (tries === 20 || /lid|asleep/.test(problem)) return { ready: false, why: problem, ...about };
+    if (tries === 20 || /lid|asleep/.test(problem)) return { taken: false, why: problem, ...about, photos: [], showsWholeArea: false };
     await delay(500);
   }
-  if (!take) return { ready: true, ...about };
   const { spots, all } = closeUpSpots(about.markedMm);
   const photos: string[] = [];
   let problem: string | undefined;
@@ -552,23 +548,48 @@ async function closeUpOf(job: Job, laser: JobConnection, take: boolean, options:
   }
   // If someone has opened the lid, leave the head where it is.
   await laser.requireReady().then(() => laser.moveTo([0, 0])).catch(error => { problem ??= why(error); });
-  return { ready: !problem, ...(problem ? { why: problem } : {}), ...about, photos, showsWholeArea: all && photos.length === spots.length };
+  return { taken: !problem, ...(problem ? { why: problem } : {}), ...about, photos, showsWholeArea: all && photos.length === spots.length };
 }
 
-/** Follow the last loaded job until it finishes, pauses or stops, or `waitSeconds` pass. Then take close-ups, unless told not to. */
+/** Photograph the last job loaded on this laser, once it has finished. */
+export async function closeUpM2Job({ host }: { host?: string }, options: M2Options = {}) {
+  return withPairedLaser(host, options, connect, async (laser, target) => {
+    const job = (await listJobs(options)).find(job => job.host === target);
+    if (job?.outcome !== "finished") {
+      throw new Error("The last job isn't known to have finished, so there is nothing to photograph. Follow it with m2_watch_job first.");
+    }
+    return { host: target, jobId: job.id, name: job.name, ...await closeUpOf(job, laser, options) };
+  });
+}
+
+/** When each job was last seen waiting and running, to tell if its start and end were seen as they happened. */
+const sightings = new Map<string, { waiting?: number; running?: number; startSeen?: boolean; ended?: number }>();
+const promptMs = 5000;
+
+/** Follow the last loaded job until it starts, finishes, pauses or stops, or `waitSeconds` pass. Only reads. */
 export async function watchM2Job(
-  { host, waitSeconds, closeUps = true }: { host?: string; waitSeconds: number; closeUps?: boolean }, options: M2Options = {},
+  { host, waitSeconds }: { host?: string; waitSeconds: number }, options: M2Options = {},
   report: (update: { percent: number; state: string }) => void = () => {}
 ) {
   return withPairedLaser(host, options, connect, async (laser, target) => {
     const latest = await openJob(target, options);
     const deadline = Date.now() + waitSeconds * 1000;
+    const seen = latest && (sightings.get(latest.id) ?? {});
+    if (latest && seen) sightings.set(latest.id, seen);
     for (;;) {
       const state = await laser.state();
       const now = Date.now();
+      let justStarted = false;
       if (latest && !latest.startedAt && (state === "WorkPlay" || isPaused(state))) {
         latest.startedAt = new Date(now).toISOString();
+        justStarted = true;
+        seen!.startSeen = seen!.waiting !== undefined && now - seen!.waiting < promptMs;
         await updateJob(latest, options);
+      }
+      if (seen) {
+        if (state === "WorkReady") seen.waiting = now;
+        else if (state === "WorkPlay" || isPaused(state)) seen.running = now;
+        else if (latest.startedAt) seen.ended ??= now;
       }
       const elapsedSeconds = latest?.startedAt ? Math.round((now - Date.parse(latest.startedAt)) / 1000) : 0;
       const about = {
@@ -586,15 +607,26 @@ export async function watchM2Job(
         const counted = done !== undefined && latest.jobsDone !== undefined;
         // A job can start and be stopped at the laser between two looks, so never seeing it run doesn't prove it didn't.
         const outcome = counted && done! > latest.jobsDone! ? "finished" : !latest.startedAt ? "unknown" : counted ? "stopped early" : "over";
-        const tookSeconds = outcome === "finished" ? await laser.lastJobSeconds() : undefined;
-        await updateJob({ ...latest, outcome, endedAt: new Date(now).toISOString(), ...(tookSeconds ? { tookSeconds } : {}) }, options);
+        const ended = seen?.ended ?? now;
+        const promptly = seen?.startSeen && seen.running !== undefined && ended - seen.running < promptMs;
+        const tookSeconds = outcome === "finished" && promptly ? Math.round((ended - Date.parse(latest.startedAt!)) / 1000) : undefined;
+        sightings.delete(latest.id);
+        await updateJob({ ...latest, outcome, endedAt: new Date(ended).toISOString(), ...(tookSeconds ? { tookSeconds } : {}) }, options);
         return {
           ...about, over: true, outcome, ...(tookSeconds ? { tookSeconds } : {}),
-          ...(outcome === "finished" ? { closeUp: await closeUpOf(latest, laser, closeUps, options) } : {})
+          ...(outcome === "finished" ? { next: "Tell the user now that the job has finished, and to keep the lid closed a moment longer. Then call m2_close_ups and show them the photos." } : {})
         };
       }
       const percent = latest?.startedAt ? Math.min(99, Math.round(100 * elapsedSeconds / latest.estimatedSeconds)) : 0;
       report({ percent, state });
+      if (justStarted && !isPaused(state)) {
+        return {
+          ...about, over: false, justStarted, aboutPercentDone: percent,
+          expectedEndAt: new Date(now + latest!.estimatedSeconds * 1000).toISOString(),
+          ...(seen!.startSeen ? {} : { note: "It was already running at the first look, so it may end sooner." }),
+          next: "Tell the user now that the job is running and about when it should end. Then call m2_watch_job again to follow it."
+        };
+      }
       if (isPaused(state) || now >= deadline) return { ...about, over: false, ...(latest ? { aboutPercentDone: percent } : {}) };
       await delay(Math.min(1000, deadline - now));
     }

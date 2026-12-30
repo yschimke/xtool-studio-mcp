@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { pairM2, readM2Status, type M2Options } from "./m2-direct.js";
-import { cancelM2Job, filmM2Job, loadM2Job, pauseM2Job, photoM2, planM2Job, planM2TestGrid, repeatM2Job, watchM2Job } from "./m2-send.js";
+import { cancelM2Job, closeUpM2Job, filmM2Job, loadM2Job, pauseM2Job, photoM2, planM2Job, planM2TestGrid, repeatM2Job, watchM2Job } from "./m2-send.js";
 import { findSpot, listJobs, listSettings, saveSettings } from "./m2-store.js";
 
 const host = z.string().optional()
@@ -170,18 +170,20 @@ export function registerM2JobTools(server: McpServer, options: M2Options = {}): 
   }, args => run(() => filmM2Job(args, options)));
 
   server.registerTool("m2_watch_job", {
-    description: "Follow the job loaded on a paired xTool M2 until it finishes, pauses or stops, or waitSeconds pass. Call it again while over is false, and tell the user when the job is done. The percentage is a guess from the estimated time, as the laser doesn't report progress. When a job finishes, this MOVES the laser head over it, with the beam off, to take close-up photos, and returns their paths in closeUp; show them to the user. Before the job ends, tell the user to keep the lid closed and their hands out until then. The head stays still while the lid is open, and closeUp.why says so. It never starts or stops a job.",
-    inputSchema: {
-      host,
-      waitSeconds: z.number().int().min(0).max(600).default(45).describe("Keep this under the client's own time limit for tools. Close-ups can take up to 30 seconds more."),
-      closeUps: z.boolean().default(true).describe("Set to false to leave the head where it is and take no photos.")
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }
+    description: "Follow the job loaded on a paired xTool M2. Returns as soon as the job starts, with its expected end, then again when it finishes, pauses or stops, or when waitSeconds pass. Call it again while over is false. Tell the user when the job starts and when it finishes, each time before calling anything else. When it has finished, call m2_close_ups. The percentage is a guess from the estimated time, as the laser doesn't report progress. tookSeconds includes pauses, and is given only if the start and the end were both seen. This only reads, and never starts or stops anything.",
+    inputSchema: { host, waitSeconds: z.number().int().min(0).max(600).default(45).describe("Keep this under the client's own time limit for tools.") },
+    annotations: { readOnlyHint: true, openWorldHint: true }
   }, (args, { _meta, sendNotification }) => run(() => watchM2Job(args, options, ({ percent, state }) => {
     const progressToken = _meta?.progressToken;
     if (progressToken === undefined) return;
     sendNotification({ method: "notifications/progress", params: { progressToken, progress: percent, total: 100, message: state } }).catch(() => {});
   })));
+
+  server.registerTool("m2_close_ups", {
+    description: "Photograph the job that just finished on a paired xTool M2, with the camera on its head. This MOVES the laser head over the job, with the beam off, and takes about 3 seconds a photo. Call it after every job that m2_watch_job says has finished, unless the user doesn't want photos, but first tell the user that the job is done and to keep the lid closed and their hands out. Show them the photos. The head stays still while the lid is open, and why says so. showsWholeArea is false if the job was too large for 6 photos or reached the bed's left edge, which the camera can't see.",
+    inputSchema: { host },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }
+  }, args => run(() => closeUpM2Job(args, options)));
 
   server.registerTool("m2_pause_job", {
     description: "Pause the job running on a paired xTool M2. It can't be resumed from here: only a person at the laser can carry on. In an emergency, tell the user to open the lid instead of waiting for this.",
