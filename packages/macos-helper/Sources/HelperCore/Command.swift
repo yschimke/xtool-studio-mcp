@@ -7,6 +7,7 @@ public enum Command: Equatable {
     case snapshot
     case openPreview(path: String)
     case save(path: String)
+    case close(path: String, discard: Bool)
     case selectLayer(path: String, layer: String)
     case selectObject(path: String, name: String)
     case renameLayer(path: String, layer: String, newName: String)
@@ -24,6 +25,7 @@ public enum Command: Equatable {
         case .snapshot: return "Read the open projects"
         case .openPreview: return "Opened the preview"
         case .save: return "Saved a project"
+        case .close: return "Asked Studio to close a project"
         case .selectLayer: return "Selected a layer"
         case .selectObject: return "Selected an object"
         case .renameLayer: return "Renamed a layer"
@@ -91,6 +93,8 @@ public enum RequestParser {
             let path = try field("path", projectPath)
             guard path.lowercased().hasSuffix(".xs") else { throw HelperError.invalid("Only .xs projects can be saved in place.") }
             command = .save(path: path)
+        case "close":
+            command = .close(path: try field("path", projectPath), discard: try field("discard", flag))
         case "selectLayer":
             command = .selectLayer(path: try field("path", projectPath), layer: try field("layerName", layerName))
         case "selectObject":
@@ -129,6 +133,14 @@ public enum RequestParser {
     private static func number(_ value: Any?) -> Double? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite else { return nil }
         return number.doubleValue
+    }
+
+    /// Has to be stated, so unsaved work is never discarded by default.
+    private static func flag(_ value: Any?, _ name: String) throws -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            throw HelperError.invalid("\(name) must be true or false.")
+        }
+        return number.boolValue
     }
 
     private static func string(_ value: Any?, _ name: String, _ limit: Int) throws -> String {

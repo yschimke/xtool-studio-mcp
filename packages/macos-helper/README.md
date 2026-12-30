@@ -25,7 +25,8 @@ Requires macOS 13 or later and Xcode or its command line tools.
 1. Move `build/xTool MCP Helper.app` to `/Applications` or `~/Applications` and open it.
 2. Choose **Set Up Access…** and turn on **xTool MCP Helper** under Accessibility.
    If you closed that window, open the app again or use its menu bar icon.
-3. Use a Studio tool from your AI tool. The helper asks whether to allow that program. Choose **Allow**, then try again.
+3. Use a Studio tool from your AI tool. The helper asks whether to allow that program, and for how long. Choose
+   **Allow**, then try again.
 
 If you had turned on Accessibility for the app running the server, you can turn it off.
 
@@ -41,32 +42,52 @@ notarizing, which `build.sh` does not do.
 | `snapshot` | Reads open projects: path, device, layers, selected object and settings |
 | `preview` | Presses **Preview** |
 | `save` | Presses the save button. `.xs` only |
+| `close` | Closes one project's tab. Leaves Studio's question about unsaved changes open, unless told to discard them |
 | `selectLayer`, `selectObject` | Selects one item by its exact name |
 | `renameLayer`, `moveObject` | Uses Studio's own menu for that layer or object |
 | `parameter` | Sets power, speed or passes for the current selection |
 
 There is no command to start, frame or pause a job, press a named button, type text, or choose another app. The two keys
 it can send go to Studio's process, not to the app in front: Tab, which moves the focus into an editor whose controls
-Studio has not made readable yet, and Return, which confirms a new layer name. Commands work only on the tab Studio is
-showing, open its Layers panel when they need it, and stop if zero or several controls match. Studio itself can be behind
-other windows.
+Studio has not made readable yet, and Return, which confirms a new layer name. Apart from `close`, commands work only on
+the tab Studio is showing. They open its Layers panel when they need it, and stop if zero or several controls match.
+Studio itself can be behind other windows.
 
 Before each command the helper checks that the running Studio is signed by Makeblock.
+
+## How long Allow lasts
+
+Each AI session starts its own copy of the server, so an answer that covers one process can mean a question every time.
+The question offers three choices:
+
+| Choice | Covers |
+| --- | --- |
+| Until this program quits | That one process |
+| For 24 hours | Every process with the same command line, including after a restart |
+| Until the helper quits | The same, with no time limit |
+
+The two longer choices let in any program on your account that runs the same file, whichever app starts it. They appear
+only when the server was started with the full path of its file. The helper keeps answers in memory and never writes them
+to disk, where another program could add its own, so it asks again after you restart the helper or the Mac.
+
+The menu lists the longer approvals. **Ask Again for Every Program** takes back every answer.
 
 ## What this protects against, and what it does not
 
 **It does**
 - Keep the permission away from your AI tool and the programs it runs.
 - Refuse other users on the Mac and anything on the network. It listens on a Unix socket in a folder only you can open.
-- Ask you before any new program can use it. The answer covers that one process and is forgotten when it or the helper quits.
+- Ask you before any new program can use it. You choose how long the answer lasts, and no command can give or extend one.
 - Stop other programs loading code into it, through the hardened runtime.
 
 **It does not**
 - Prove who is asking. The server runs under `node`, which any program can run, so the question shows what macOS reports
-  and leaves the decision to you.
+  and leaves the decision to you. A program can also misreport its own command line, so a longer approval is a
+  convenience, not a lock.
 - Protect against malware already running as you. It could change the server's files, or act through a server you allowed.
   The most it gains from the helper is the commands above.
-- Make every edit safe. An allowed AI tool can change power, speed and passes and save over an `.xs` file. Check the
+- Make every edit safe. An allowed AI tool can change power, speed and passes, save over an `.xs` file, and
+  close a project without saving it. Check the
   project in Studio before you start a job.
 - Limit what macOS lets the helper do. The limit to Studio is in this code, in
   [Studio.swift](Sources/HelperApp/Studio.swift) and [Command.swift](Sources/HelperCore/Command.swift).

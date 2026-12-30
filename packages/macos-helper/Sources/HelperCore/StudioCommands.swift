@@ -23,6 +23,7 @@ public struct StudioCommands {
     }
 
     private static let titleSuffix = " - xTool Studio"
+    private static let shellAddress = "atomm://renderer/shell"
     private static let editorAddress = "atomm://renderer/editor/"
     private static let connections = [
         "connected": "connected", "已连接": "connected", "disconnected": "disconnected", "not connected": "disconnected",
@@ -49,6 +50,8 @@ public struct StudioCommands {
             return try withDocument(path) { document in
                 try press(Self.buttons(document.children, ["Save locally", "保存到本地"], iconOnly: "saveLocalBtn"))
             }
+        case .close(let path, let discard):
+            return try close(path, discard: discard)
         case .selectLayer(let path, let layer):
             return try withLayersPanel(path) { document in
                 try press(Self.layers(document.children).filter { $0.name == layer }.map(\.label))
@@ -110,12 +113,56 @@ public struct StudioCommands {
         }
     }
 
+    /// Closes one tab, showing or not. Studio asks about unsaved changes first, and unless told to discard them
+    /// this leaves that question open for the user.
+    private func close(_ path: String, discard: Bool) throws -> String {
+        let windows = try screen.readWindows()
+        let matches = documents(in: windows).filter { $0.path == path }
+        guard matches.count == 1 else { return matches.isEmpty ? "project_not_found" : "ambiguous" }
+        guard matches[0].isComplete else { throw Self.incomplete }
+        // A question that is already open may be about another project, so answering it could lose that one's changes.
+        guard Self.discardButtons(windows).isEmpty else { return "save_prompt_pending" }
+        guard try press(Self.closeControls(windows, title: matches[0].title)) == "invoked" else { return "close_control_unavailable" }
+        var discarded = false
+        for _ in 0..<8 {
+            let windows = try screen.readWindows()
+            if !documents(in: windows).contains(where: { $0.path == path }) { break }
+            let buttons = Self.discardButtons(windows)
+            guard !buttons.isEmpty, !discarded else { continue }
+            guard discard else { return "save_prompt_pending" }
+            guard try press(buttons) == "invoked" else { return "discard_control_unavailable" }
+            discarded = true
+        }
+        return discarded ? "discarded" : "invoked"
+    }
+
+    private static func discardButtons(_ windows: [UIWindow]) -> [UINode] {
+        windows.flatMap { buttons($0.nodes, ["Don't Save", "Don't save", "Don’t Save", "Don’t save", "不保存"]) }
+    }
+
+    /// The tab strip is a page of its own. A tab's close control is the unnamed icon right after its title.
+    static func closeControls(_ windows: [UIWindow], title: String) -> [UINode] {
+        windows.flatMap { window -> [UINode] in
+            let nodes = window.nodes
+            return nodes.indices.dropLast(2).compactMap { index in
+                let label = nodes[index], control = nodes[index + 1], icon = nodes[index + 2]
+                guard label.role == "AXStaticText", label.text == title,
+                      control.role == "AXGroup", control.text.isEmpty, control.enabled, control.depth == label.depth,
+                      icon.role == "AXImage", icon.depth == control.depth + 1,
+                      let page = nodes[..<index].last(where: { $0.role == "AXWebArea" }),
+                      page.url == shellAddress, page.depth < label.depth else { return nil }
+                return control
+            }
+        }
+    }
+
+    private static let incomplete = HelperError("incomplete",
+        "Some of Studio's controls could not be read, so the helper made no further changes. Check the project before retrying.")
+
     private func withDocument(_ path: String, _ body: (Document) throws -> String) throws -> String {
         let matches = try documents().filter { $0.active && $0.path == path }
         guard matches.count == 1 else { return matches.isEmpty ? "project_not_active" : "ambiguous" }
-        guard matches[0].isComplete else {
-            throw HelperError("incomplete", "Some of Studio's controls could not be read, so the helper made no further changes. Check the project before retrying.")
-        }
+        guard matches[0].isComplete else { throw Self.incomplete }
         guard Self.hasEditor(matches[0].children) else {
             throw HelperError("controls_unavailable", "Studio has not made this project's controls readable yet. Bring Studio to the front, click inside the project, then try again.")
         }
@@ -149,16 +196,16 @@ public struct StudioCommands {
     /// keyboard focus enters the page, so when the active editor is still empty this presses Tab once, which only moves the focus.
     func documents() throws -> [Document] {
         func isEmpty(_ documents: [Document]) -> Bool { documents.contains { $0.active && !Self.hasEditor($0.children) } }
-        var documents = try readDocuments()
+        var documents = self.documents(in: try screen.readWindows())
         guard isEmpty(documents) else { return documents }
         try screen.send(.tab)
         // Studio takes a moment to add the controls.
-        for _ in 0..<4 where isEmpty(documents) { documents = try readDocuments() }
+        for _ in 0..<4 where isEmpty(documents) { documents = self.documents(in: try screen.readWindows()) }
         return documents
     }
 
-    private func readDocuments() throws -> [Document] {
-        try screen.readWindows().flatMap { window -> [Document] in
+    private func documents(in windows: [UIWindow]) -> [Document] {
+        windows.flatMap { window -> [Document] in
             let pages = window.nodes.indices.filter { ["AXWebArea", "AXDocument"].contains(window.nodes[$0].role) }
             return pages.compactMap { index in
                 let node = window.nodes[index]

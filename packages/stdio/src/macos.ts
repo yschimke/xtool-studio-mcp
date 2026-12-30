@@ -272,12 +272,13 @@ function run(argv) {
 }
 `;
 
-export type MacAction = "status" | "snapshot" | "preview" | "save" | "selectLayer" | "parameter"
+export type MacAction = "status" | "snapshot" | "preview" | "save" | "close" | "selectLayer" | "parameter"
   | "selectObject" | "renameLayer" | "moveObject";
 
 export async function runMacStudio(action: MacAction, parameters: Record<string, unknown> = {}, timeout = 12000) {
   const helped = await runWithHelper(action, parameters, timeout);
   if (helped) return helped.result;
+  if (action === "close") throw new Error("Closing Studio project tabs on macOS needs xTool MCP Helper. See packages/macos-helper/README.md.");
   // No helper on this Mac: use System Events, which needs Accessibility access for the app running this server.
   try {
     const { stdout } = await execute("/usr/bin/osascript", [

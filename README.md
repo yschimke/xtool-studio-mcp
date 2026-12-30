@@ -120,9 +120,9 @@ Material preset IDs can be specific to a Studio installation. Read the preset fr
 
 ### 关闭全部项目 · Close all projects
 
-在 Windows 上，调用 `studio_close_all_projects` 并传入 `{}`，遇到保存提示时会停下来。确认要放弃所有未保存修改时，传入以下参数。已在 Studio 1.9.11 验证，工具会在保存提示中选择「不保存」，然后继续关闭其余项目。
+在 Windows 上，或在安装了 xTool MCP Helper 的 macOS 上，调用 `studio_close_all_projects` 并传入 `{}`，遇到保存提示时会停下来。确认要放弃所有未保存修改时，传入以下参数。已在 Studio 1.9.11 验证，工具会在保存提示中选择「不保存」，然后继续关闭其余项目。
 
-On Windows, call `studio_close_all_projects` with `{}` to stop at the first save prompt. Use the arguments below when you want to discard all unsaved changes. Verified on Studio 1.9.11, where the tool selects **Don't Save** and continues closing the remaining projects.
+On Windows, or on macOS with xTool MCP Helper, call `studio_close_all_projects` with `{}` to stop at the first save prompt. Use the arguments below when you want to discard all unsaved changes. Verified on Studio 1.9.11, where the tool selects **Don't Save** and continues closing the remaining projects.
 
 ```json
 {"onUnsaved":"discard"}
@@ -142,8 +142,8 @@ The response lists closed and open projects in `closed` and `remaining`. If the 
 | `studio_list_editors` | 查看工程标签和可读的画布、图层及选区 | List project tabs and available canvas, layer, and selection details |
 | `studio_device_status` | 读取 Studio 显示的设备连接状态 | Read the connection indicator shown by Studio |
 | `studio_open_project` | 打开 XS 或 XCS 并尝试按完整路径确认标签 | Open XS or XCS and check for a tab matching the full path |
-| `studio_close_project` | 在 Windows 按绝对路径关闭项目标签 | Close a project tab by absolute path on Windows |
-| `studio_close_all_projects` | 在 Windows 逐个关闭项目。默认停在保存提示，可显式传入 `onUnsaved: "discard"` 全部不保存 | Close project tabs on Windows. Stops at save prompts by default. Pass `onUnsaved: "discard"` to discard unsaved changes |
+| `studio_close_project` | 按绝对路径关闭项目标签。macOS 需要 xTool MCP Helper | Close a project tab by absolute path. On macOS this needs xTool MCP Helper |
+| `studio_close_all_projects` | 逐个关闭项目。macOS 需要 xTool MCP Helper。默认停在保存提示，可显式传入 `onUnsaved: "discard"` 全部不保存 | Close project tabs. On macOS this needs xTool MCP Helper. Stops at save prompts by default. Pass `onUnsaved: "discard"` to discard unsaved changes |
 | `studio_select_layer` | 按名称选中图层中的对象 | Select objects on a named layer |
 | `studio_select_shape` | 按对象列表中的唯一名称选择 XS 图形 | Select an XS shape by its unique name in the live object list |
 | `studio_rename_live_layer` | 重命名前台工程中的图层 | Rename a layer in the foreground project |

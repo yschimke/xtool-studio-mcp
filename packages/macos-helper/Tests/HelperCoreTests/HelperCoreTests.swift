@@ -18,6 +18,11 @@ private final class FakeStudio: StudioScreen {
     var keys: [FixedKey] = []
     var values: [Int: String] = [:]
     var menu: [UINode] = []
+    /// Text beside the open project's tab, and whether closing it makes Studio ask about unsaved changes.
+    var tabTitles = ["Other", "My tag"]
+    var hasUnsavedChanges = false
+    var prompt: [UINode] = []
+    private var isClosed = false
     private var nodes: [UINode] = []
 
     private func node(_ depth: Int, _ role: String, _ text: String? = nil, id: String? = nil) -> UINode {
@@ -54,13 +59,21 @@ private final class FakeStudio: StudioScreen {
     func readWindows() -> [UIWindow] {
         var list = [
             node(0, "AXWindow", "xTool Studio"),
+            UINode(handle: 0, depth: 1, role: "AXWebArea", title: "electron-renderer", url: "atomm://renderer/shell")
+        ]
+        for title in tabTitles {
+            list += [node(3, "AXGroup"), node(4, "AXStaticText", title), node(4, "AXGroup", id: "close \(title)"), node(5, "AXImage")]
+        }
+        list += [
             // Another open tab. Its controls stay readable while it is behind.
             UINode(handle: 0, depth: 1, role: "AXWebArea", title: "Other - xTool Studio",
                    url: "atomm://renderer/editor/?path=/Users/me/Other.xs&type=localClient"),
-            node(2, "AXButton", "Preview", id: "preview"),
-            UINode(handle: 0, depth: 1, role: "AXWebArea", title: "My tag - xTool Studio", url: url)
+            node(2, "AXButton", "Preview", id: "preview")
         ]
-        list += editor() + menu + extra
+        if !isClosed {
+            list.append(UINode(handle: 0, depth: 1, role: "AXWebArea", title: "My tag - xTool Studio", url: url))
+            list += editor() + menu + extra + prompt
+        }
         if homeInFront { list.append(UINode(handle: 0, depth: 1, role: "AXWebArea", title: "xTool Studio", url: "atomm://renderer/home")) }
         for index in list.indices { list[index].handle = index }
         nodes = list
@@ -71,6 +84,10 @@ private final class FakeStudio: StudioScreen {
     func perform(_ action: String, on handle: Int) -> Bool {
         actions.append("\(action) \(nodes[handle].role) \(nodes[handle].text.isEmpty ? nodes[handle].identifier ?? "" : nodes[handle].text)")
         if nodes[handle].identifier == "layer-object" { panelOpen = true }
+        if nodes[handle].identifier == "close My tag" {
+            if hasUnsavedChanges { prompt = ["Cancel", "Don't Save", "Save"].map { node(3, "AXButton", $0) } } else { isClosed = true }
+        }
+        if nodes[handle].text == "Don't Save" { isClosed = true }
         if action == "AXShowMenu" {
             menu = [
                 UINode(handle: 0, depth: 2, role: "AXMenuItem", title: "Rename"),
@@ -196,6 +213,32 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(studio.actions, ["AXPress AXButton layer-object", "AXPress AXStaticText Outline"])
     }
 
+    func testClosesOnlyTheNamedTab() throws {
+        XCTAssertEqual(try run(.close(path: "/Users/me/Missing.xs", discard: true)), "project_not_found")
+        XCTAssertEqual(studio.actions, [])
+        XCTAssertEqual(try run(.close(path: path, discard: false)), "invoked")
+        XCTAssertEqual(studio.actions, ["AXPress AXGroup close My tag"])
+        XCTAssertEqual(studio.keys, [])
+    }
+
+    func testCloseLeavesTheUnsavedQuestionUnlessToldToDiscard() throws {
+        studio.hasUnsavedChanges = true
+        XCTAssertEqual(try run(.close(path: path, discard: false)), "save_prompt_pending")
+        XCTAssertEqual(studio.actions, ["AXPress AXGroup close My tag"])
+        // The open question could belong to any project by now, so a later request does not answer it.
+        XCTAssertEqual(try run(.close(path: path, discard: true)), "save_prompt_pending")
+        XCTAssertEqual(studio.actions.count, 1)
+        studio.prompt = []
+        XCTAssertEqual(try run(.close(path: path, discard: true)), "discarded")
+        XCTAssertEqual(studio.actions.last, "AXPress AXButton Don't Save")
+    }
+
+    func testCloseStopsWhenTabsShareATitle() throws {
+        studio.tabTitles = ["My tag", "My tag"]
+        XCTAssertEqual(try run(.close(path: path, discard: true)), "close_control_unavailable")
+        XCTAssertEqual(studio.actions, [])
+    }
+
     func testSavePressesTheIconOnlyWhileItHasNoOtherLabel() throws {
         XCTAssertEqual(try run(.save(path: path)), "invoked")
         XCTAssertEqual(studio.actions, ["AXPress AXButton saveLocalBtn"])
@@ -229,6 +272,8 @@ final class RequestTests: XCTestCase {
             #"{"version":1,"action":"preview","path":"relative.xs"}"#,
             #"{"version":1,"action":"preview","path":"/etc/passwd"}"#,
             #"{"version":1,"action":"save","path":"/a/b.xcs"}"#,
+            #"{"version":1,"action":"close","path":"/a/b.xs"}"#,
+            #"{"version":1,"action":"close","path":"/a/b.xs","discard":1}"#,
             #"{"version":1,"action":"selectObject","path":"/a/b.xs","name":"a\nb"}"#,
             #"{"version":1,"action":"renameLayer","path":"/a/b.xs","layerName":"a","newName":"b c"}"#,
             #"{"version":1,"action":"parameter","path":"/a/b.xs","parameter":"powerPct","value":101}"#,
@@ -243,20 +288,50 @@ final class ConnectionTests: XCTestCase {
     func testApprovalBelongsToOneProcess() {
         let approvals = Approvals()
         let first = ClientProcess(pid: 10, version: 1), afterExec = ClientProcess(pid: 10, version: 2)
-        XCTAssertEqual(approvals.check(first), .ask)
-        XCTAssertEqual(approvals.check(first), .waiting)
-        XCTAssertEqual(approvals.check(afterExec), .waiting)
-        approvals.answer(first, allow: true)
-        XCTAssertEqual(approvals.check(first), .allowed)
-        XCTAssertEqual(approvals.check(afterExec), .ask)
-        approvals.answer(afterExec, allow: false)
-        XCTAssertEqual(approvals.check(afterExec), .denied)
+        XCTAssertEqual(approvals.check(first, program: nil), .ask)
+        XCTAssertEqual(approvals.check(first, program: nil), .waiting)
+        XCTAssertEqual(approvals.check(afterExec, program: nil), .waiting)
+        approvals.answer(first, program: nil, .allowProcess)
+        XCTAssertEqual(approvals.check(first, program: nil), .allowed)
+        XCTAssertEqual(approvals.check(afterExec, program: nil), .ask)
+        approvals.answer(afterExec, program: nil, .deny)
+        XCTAssertEqual(approvals.check(afterExec, program: nil), .denied)
         approvals.isOn = false
-        XCTAssertEqual(approvals.check(first), .denied)
-        XCTAssertFalse(approvals.isAllowed(first))
+        XCTAssertEqual(approvals.check(first, program: nil), .denied)
+        XCTAssertFalse(approvals.isAllowed(first, program: nil))
         approvals.isOn = true
-        XCTAssertFalse(approvals.isAllowed(first))
-        XCTAssertEqual(approvals.check(first), .ask)
+        XCTAssertFalse(approvals.isAllowed(first, program: nil))
+        XCTAssertEqual(approvals.check(first, program: nil), .ask)
+    }
+
+    func testLongerApprovalCoversTheSameProgramOnly() {
+        var now = Date(timeIntervalSince1970: 1000)
+        let approvals = Approvals(now: { now })
+        let server = ["/bin/node", "/s/index.js"], other = ["/bin/node", "/s/other.js"]
+        let first = ClientProcess(pid: 10, version: 1), restarted = ClientProcess(pid: 11, version: 1), third = ClientProcess(pid: 12, version: 1)
+        XCTAssertEqual(approvals.check(first, program: server), .ask)
+        approvals.answer(first, program: server, .allowProgram(until: now.addingTimeInterval(60)))
+        XCTAssertEqual(approvals.check(restarted, program: server), .allowed)
+        XCTAssertTrue(approvals.isAllowed(restarted, program: server))
+        XCTAssertFalse(approvals.isAllowed(third, program: other))
+        XCTAssertFalse(approvals.isAllowed(third, program: nil))
+        XCTAssertEqual(approvals.allowedPrograms.count, 1)
+        now += 60
+        XCTAssertFalse(approvals.isAllowed(first, program: server))
+        XCTAssertEqual(approvals.allowedPrograms.count, 0)
+        XCTAssertEqual(approvals.check(restarted, program: server), .ask)
+        approvals.answer(restarted, program: server, .allowProgram(until: nil))
+        now += 1e9
+        XCTAssertEqual(approvals.check(third, program: server), .allowed)
+        approvals.forget()
+        XCTAssertFalse(approvals.hasAnswers)
+        XCTAssertEqual(approvals.check(third, program: server), .ask)
+        // Nothing to recognise it by later, so only this process is covered.
+        approvals.answer(third, program: nil, .allowProgram(until: nil))
+        XCTAssertTrue(approvals.isAllowed(third, program: nil))
+        XCTAssertFalse(approvals.isAllowed(first, program: nil))
+        approvals.isOn = false
+        XCTAssertEqual(approvals.check(third, program: nil), .denied)
     }
 
     func testSocketIsPrivateAndReportsTheCaller() throws {

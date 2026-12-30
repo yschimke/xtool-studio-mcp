@@ -106,7 +106,7 @@ export function registerStudioTools(server: McpServer): void {
   const closeProjects = async (projectPath?: string, discard = false): Promise<CallToolResult> => {
     const deadline = performance.now() + 50000;
     try {
-      if (process.platform !== "win32") throw new Error("Closing Studio project tabs is currently supported on Windows.");
+      if (process.platform !== "win32" && process.platform !== "darwin") throw new Error("Closing Studio project tabs requires Windows or macOS.");
       if (projectPath !== undefined && !isAbsolute(projectPath)) throw new Error("Provide an absolute project path.");
       return await withDesktopLock(async () => {
         const snapshot = await editorSnapshot();
@@ -137,8 +137,10 @@ export function registerStudioTools(server: McpServer): void {
             }
             let next: typeof snapshot;
             try {
-              const { stdout } = await runStudioScript(closeProjectScript(target.projectPath, target.title, discard), 12000);
-              status = stdout.trim();
+              // The macOS helper finds a tab by its file, so it cannot close a project that was never saved.
+              status = process.platform === "darwin" && !target.projectPath ? "close_control_unavailable"
+                : await desktopAction("close", { path: target.projectPath, discard },
+                  () => closeProjectScript(target.projectPath, target.title, discard), 12000);
               if (!["invoked", "discarded", "pending_discarded"].includes(status)) break;
               await delay(250);
               next = await editorSnapshot(7000);
@@ -170,12 +172,12 @@ export function registerStudioTools(server: McpServer): void {
   };
   const closeAnnotations = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
   server.registerTool("studio_close_project", {
-    description: "Close the Studio tab matching an absolute project path on Windows. Leaves any Studio save prompt open for the user.",
+    description: "Close the Studio tab matching an absolute project path on Windows, or on macOS with xTool MCP Helper. Leaves any Studio save prompt open for the user.",
     inputSchema: { projectPath: z.string().min(1) },
     annotations: closeAnnotations
   }, ({ projectPath }) => closeProjects(projectPath));
   server.registerTool("studio_close_all_projects", {
-    description: "Close open Studio project tabs on Windows. Stops at save prompts by default. Pass onUnsaved: discard only when explicitly authorized to discard all unsaved project changes.",
+    description: "Close open Studio project tabs on Windows, or on macOS with xTool MCP Helper. Stops at save prompts by default. Pass onUnsaved: discard only when explicitly authorized to discard all unsaved project changes.",
     inputSchema: { onUnsaved: z.enum(["stop", "discard"]).default("stop") },
     annotations: closeAnnotations
   }, ({ onUnsaved }) => closeProjects(undefined, onUnsaved === "discard"));

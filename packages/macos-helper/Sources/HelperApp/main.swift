@@ -66,12 +66,15 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handle(_ data: Data, from client: ClientProcess) -> Data {
         do {
             let request = try RequestParser.parse(data)
-            try authorize(client)
+            // Said before asking for approval, so the user is not asked to allow something that cannot work yet.
+            if request.command != .status, approvals.isOn, !AXIsProcessTrusted() { throw Self.needsAccess }
+            let program = ClientDescription(pid: client.pid).commandLine
+            try authorize(client, program)
             let deadline = Date().addingTimeInterval(request.timeout)
             return Reply.success(try work.sync {
                 guard Date() < deadline else { throw HelperError("busy", "The helper is still working on another command.") }
                 let result = try run(request.command, deadline) { [approvals] in
-                    guard approvals.isAllowed(client) else {
+                    guard approvals.isAllowed(client, program: program) else {
                         throw HelperError("turned_off", "Live control was turned off while the command was running. Check the project before retrying.")
                     }
                 }
@@ -86,10 +89,13 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func authorize(_ client: ClientProcess) throws {
+    private static let needsAccess = HelperError("accessibility_required",
+        "xTool MCP Helper needs Accessibility access. Ask the user to choose Set Up Access in its menu bar menu. The app running the MCP server does not need it.")
+
+    private func authorize(_ client: ClientProcess, _ program: [String]?) throws {
         let waiting = HelperError("approval_required",
             "xTool MCP Helper is asking on this Mac's screen whether to allow this connection. Ask the user to answer it, then try again.")
-        switch approvals.check(client) {
+        switch approvals.check(client, program: program) {
         case .allowed: return
         case .waiting: throw waiting
         case .denied:
@@ -109,20 +115,37 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.messageText = "Allow control of xTool Studio?"
         alert.informativeText = """
-            \(description.startedBy.map { "A program started by \($0)" } ?? "A program") wants to read and edit your open Studio projects. \
+            \(description.startedBy.map { "A program started by \($0)" } ?? "A program") wants to read, edit and close your Studio projects. \
             It cannot start a laser job through this helper.
 
-            Program: \(description.program)
-
-            If you allow it, this lasts until that program or the helper quits.
+            Program: \(description.program)\(description.script.map { "\nRunning: \($0)" } ?? "")
             """
+        let choices = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26))
+        choices.addItems(withTitles: ["Until this program quits", "For 24 hours", "Until the helper quits"])
+        if description.commandLine != nil {
+            alert.informativeText += """
+                \n
+                Choose how long Allow lasts. The two longer choices also cover restarts and anything else on your account \
+                that runs this same file, whichever app starts it. You can take them back in the helper’s menu.
+                """
+            choices.setAccessibilityLabel("How long Allow lasts")
+            alert.accessoryView = choices
+        } else {
+            alert.informativeText += "\n\nIf you allow it, this lasts until that program or the helper quits."
+        }
         // The first button answers the Return key, so it is the safe one.
         alert.addButton(withTitle: "Don’t Allow")
         alert.addButton(withTitle: "Allow")
         alert.addButton(withTitle: "Turn Off Live Control")
         NSApp.activate(ignoringOtherApps: true)
         let answer = alert.runModal()
-        approvals.answer(client, allow: answer == .alertSecondButtonReturn)
+        let allowed: Approvals.Answer
+        switch choices.indexOfSelectedItem {
+        case 1: allowed = .allowProgram(until: Date().addingTimeInterval(24 * 60 * 60))
+        case 2: allowed = .allowProgram(until: nil)
+        default: allowed = .allowProcess
+        }
+        approvals.answer(client, program: description.commandLine, answer == .alertSecondButtonReturn ? allowed : .deny)
         if answer == .alertThirdButtonReturn { approvals.isOn = false }
     }
 
@@ -141,10 +164,7 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             ] as [String: Any]
         }
-        guard trusted else {
-            throw HelperError("accessibility_required",
-                "xTool MCP Helper needs Accessibility access. Ask the user to choose Set Up Access in its menu bar menu. The app running the MCP server does not need it.")
-        }
+        guard trusted else { throw Self.needsAccess }
         guard let studio else {
             if command == .snapshot { return [] as [Any] }
             return "studio_not_running"
@@ -162,6 +182,12 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
         note(menu, "Last: \(lastAction)")
         menu.addItem(.separator())
         add(menu, "Allow Live Control", #selector(toggle)).state = approvals.isOn ? .on : .off
+        for (program, until) in approvals.allowedPrograms {
+            let name = program.dropFirst().first { $0.hasPrefix("/") } ?? program[0]
+            let end = until.map { "until " + DateFormatter.localizedString(from: $0, dateStyle: .short, timeStyle: .short) } ?? "until the helper quits"
+            note(menu, "Allowed \(end): \((name as NSString).abbreviatingWithTildeInPath)")
+        }
+        add(menu, "Ask Again for Every Program", #selector(forget)).isEnabled = approvals.hasAnswers
         add(menu, "Save Studio’s Control List…", #selector(saveControlList)).isEnabled = trusted
         menu.addItem(.separator())
         add(menu, "Quit xTool MCP Helper", #selector(quit))
@@ -184,6 +210,7 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
     }
 
+    @objc private func forget() { approvals.forget() }
     @objc private func toggle() { approvals.isOn.toggle() }
     @objc private func quit() { NSApp.terminate(nil) }
 
