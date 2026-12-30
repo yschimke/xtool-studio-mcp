@@ -29,6 +29,8 @@ const headOffsetY = 9.8;
 /** How far a line may stray from the true curve. */
 const tolerance = 0.02;
 const maxPoints = 400_000;
+/** Longest total outline in one job. It bounds the work of finding retraced lines, and takes over half an hour even at 100 mm/s. */
+const maxOutlineMm = 200_000;
 /** mm/s², from the cut's `M32 X1000Y1000`, which is read here as its acceleration. */
 const acceleration = 1000;
 /** Speed of travel moves, from the cut's `G0 X0 Y0 U0 F7200`. */
@@ -150,6 +152,9 @@ export function checkSize(job: Operation[]) {
   const points = job.reduce((sum, { lines, settings }) => sum + settings.passes * lines.reduce((n, line) => n + line.length, 0), 0);
   if (points > maxPoints) throw new Error("The job is too detailed to send this way. Use wider line spacing, or a smaller or simpler design.");
   if (lines.some(line => line.some(point => !point.every(Number.isFinite)))) throw new Error("The design has an invalid coordinate.");
+  const outlineMm = job.filter(({ rows }) => !rows).flatMap(({ lines }) => lines).reduce((sum, line) =>
+    sum + line.slice(1).reduce((n, [x, y], i) => n + Math.hypot(x - line[i]![0], y - line[i]![1]), 0), 0);
+  if (outlineMm > maxOutlineMm) throw new Error("The job's outlines add up to more than 200 m, which is too long to send this way. Use a simpler design, or fill it instead.");
 }
 
 const joules = ({ powerPercent, speedMmS, passes }: Settings) => laserWatts * powerPercent / 100 / speedMmS * passes;

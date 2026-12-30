@@ -11,7 +11,7 @@ import { PNG } from "pngjs";
 import { WebSocketServer, type WebSocket } from "ws";
 import { encodeFrame, encodePayload, pairM2, splitFrames } from "../src/m2-direct.js";
 import { fillRows, photoRows, placeJob, readLayers, readSvg, type Layer } from "../src/m2-design.js";
-import { allLines, boxOf, buildGcode, checkGcode, estimateSeconds, order, peakEnergy, type Operation, type Point } from "../src/m2-job.js";
+import { allLines, boxOf, buildGcode, checkGcode, checkSize, estimateSeconds, order, peakEnergy, type Operation, type Point } from "../src/m2-job.js";
 import { readCamera, toPhoto } from "../src/m2-camera.js";
 import { cancelM2Job, filmM2Job, loadM2Job, pauseM2Job, photoM2, planM2Job, planM2TestGrid, repeatM2Job, watchM2Job } from "../src/m2-send.js";
 import { findSpot, listJobs, listSettings, saveSettings } from "../src/m2-store.js";
@@ -331,6 +331,15 @@ test("counts the energy of straight, shared and retraced lines", () => {
   const box = (x: number): Point[] => [[x, 0], [x + 10, 0], [x + 10, 10], [x, 10], [x, 0]];
   near([score(box(0))], 2.5);
   near([score(box(0), box(10))], 5);
+});
+
+test("refuses outlines too long to check for retraced lines", () => {
+  const back = (times: number): Operation => ({ kind: "score", settings, lines: [Array.from({ length: times + 1 }, (_, i): Point => [i % 2 * 400, 0])] });
+  checkSize([back(500)]);
+  assert.equal(Math.round(peakEnergy([back(500)]) / 2.5), 500);
+  assert.throws(() => checkSize([back(501)]), /200 m/);
+  assert.throws(() => checkSize([back(300), back(300)]), /200 m/);
+  checkSize([{ ...back(501), rows: true }]);
 });
 
 test("leaves out invisible shapes and refuses part-transparent ones", () => {
