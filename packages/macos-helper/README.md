@@ -26,7 +26,7 @@ Requires macOS 13 or later and Xcode or its command line tools.
 2. Choose **Set Up Access…** and turn on **xTool MCP Helper** under Accessibility.
    If you closed that window, open the app again or use its menu bar icon.
 3. Use a Studio tool from your AI tool. The helper asks whether to allow that program, and for how long. Choose
-   **Allow**, then try again.
+   an answer, then try again.
 
 If you had turned on Accessibility for the app running the server, you can turn it off.
 
@@ -62,9 +62,9 @@ The question offers three choices:
 
 | Choice | Covers |
 | --- | --- |
-| Allow until this program quits | That one process |
-| Allow for 24 hours | Every process with the same command line, including after a restart |
-| Allow until the helper quits | The same, with no time limit |
+| Allow Until This Program Quits | That one process |
+| Allow for 24 Hours | Every process with the same command line, including after a restart |
+| Allow Until the Helper Quits | The same, with no time limit |
 
 The two longer choices let in any program on your account that runs the same file, whichever app starts it. They appear
 only when the server was started with the full path of its file. The helper keeps answers in memory and never writes them
