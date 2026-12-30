@@ -565,12 +565,27 @@ test("doesn't claim a job never ran when it only wasn't seen running", async () 
   }
 });
 
+test("cuts holes before the outline around them across cut steps", async () => {
+  const path = join(dir, "nested-cuts.svg");
+  const square = (x: number, size: number, color: string) => `<path fill="none" stroke="${color}" d="M${x} ${x}h${size}v${size}h-${size}z"/>`;
+  const cuts = async (...colors: string[]) => (await readLayers(colors.map((color, i) =>
+    ({ kind: "cut" as const, svgPath: path, color, powerPercent: 90 + i, speedMmS: 5, passes: 1 })))).job
+    .map(({ settings, lines }) => [settings.powerPercent, lines.map(line => boxOf([line]).left)]);
+  await writeFile(path, svg(square(1, 40, "red") + square(5, 20, "blue") + square(10, 5, "red")));
+  assert.deepEqual(await cuts("red", "blue"), [[90, [10]], [91, [5]], [90, [1]]]);
+  await writeFile(path, svg(square(1, 5, "red") + square(20, 5, "blue") + square(30, 5, "red")));
+  assert.deepEqual(await cuts("red", "blue"), [[90, [1, 30]], [91, [20]]]);
+});
+
 test("remembers one setting per material, thickness and kind", async () => {
   const options = { storePath: join(dir, "settings", "m2.json") };
   const entry = { material: "Plywood", thicknessMm: 3, kind: "engrave" as const, powerPercent: 50, speedMmS: 240, passes: 1 };
   assert.equal((await saveSettings(entry, options)).replaced, null);
   assert.equal((await saveSettings({ ...entry, material: "plywood", speedMmS: 200 }, options)).replaced?.speedMmS, 240);
   assert.deepEqual((await listSettings(options)).map(({ speedMmS }) => speedMmS), [200]);
+  const names = Array.from({ length: 8 }, (_, i) => `wood ${i}`);
+  await Promise.all(names.map(material => saveSettings({ ...entry, material }, options)));
+  assert.deepEqual((await listSettings(options)).map(({ material }) => material), ["plywood", ...names]);
 });
 
 test("finds bed positions in a photo and draws the job on it", async () => {

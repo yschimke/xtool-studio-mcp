@@ -31,9 +31,14 @@ const jobsFolder = (options: M2Options) => join(storeFolder(options), "m2-jobs")
 const settingsFile = (options: M2Options) => join(storeFolder(options), "m2-materials.json");
 
 async function writeJson(path: string, value: unknown) {
-  const temporary = `${path}.${process.pid}.tmp`;
-  await writeFile(temporary, JSON.stringify(value), { mode: 0o600 });
-  await rename(temporary, path);
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify(value), { mode: 0o600 });
+    await rename(temporary, path);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
 }
 
 async function readJson<T>(path: string, missing: T): Promise<T> {
@@ -137,8 +142,16 @@ export type Saved = { material: string; thicknessMm: number; kind: Kind; note?: 
 
 export const listSettings = (options: M2Options) => readJson<Saved[]>(settingsFile(options), []);
 
-/** Remember settings that worked, replacing any for the same material, thickness and kind of step. */
-export async function saveSettings(entry: Omit<Saved, "savedAt">, options: M2Options) {
+let saving: Promise<unknown> = Promise.resolve();
+
+/** Remember settings that worked, replacing any for the same material, thickness and kind of step. One at a time, so none are lost. */
+export function saveSettings(entry: Omit<Saved, "savedAt">, options: M2Options) {
+  const result = saving.then(() => addSettings(entry, options));
+  saving = result.catch(() => undefined);
+  return result;
+}
+
+async function addSettings(entry: Omit<Saved, "savedAt">, options: M2Options) {
   await mkdir(storeFolder(options), { recursive: true, mode: 0o700 });
   const same = (other: Saved) => other.material.trim().toLowerCase() === entry.material.trim().toLowerCase() &&
     other.thicknessMm === entry.thicknessMm && other.kind === entry.kind;

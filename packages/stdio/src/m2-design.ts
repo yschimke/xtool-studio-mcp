@@ -5,7 +5,7 @@ import jpeg from "jpeg-js";
 import opentype from "opentype.js";
 import { PNG } from "pngjs";
 import svgpath from "svgpath";
-import { bed, boxOf, flatten, isClosed, order, shift, type Box, type Kind, type Operation, type Point, type Settings } from "./m2-job.js";
+import { bed, boxOf, flatten, isClosed, order, orderCuts, shift, type Box, type Kind, type Operation, type Point, type Settings } from "./m2-job.js";
 
 export type Layer = Settings & {
   kind: Kind;
@@ -368,7 +368,8 @@ export async function readLayers(layers: Layer[]): Promise<{ job: Operation[]; u
     const { powerPercent, speedMmS, passes } = layer;
     job.push({ kind, settings: { powerPercent, speedMmS, passes }, ...await readLayer(layer, unused) });
   }
-  return { job, unusedColors: [...new Set([...unused.values()].flatMap(colors => [...colors]))] };
+  const cuts = orderCuts(job.filter(({ kind }) => kind === "cut"));
+  return { job: [...job.filter(({ kind }) => kind !== "cut"), ...cuts], unusedColors: [...new Set([...unused.values()].flatMap(colors => [...colors]))] };
 }
 
 /** Digits as strokes, like a calculator's, so labels need no font. */
