@@ -177,7 +177,7 @@ These tools don't use Studio. They send only read requests from a fixed list, so
 
 默认关闭，设置环境变量 `XTOOL_M2_JOBS=1` 后启用。仅支持平台上的 20W 蓝光激光头。填充和照片雕刻使用切割任务中见过的指令，尚未在真机上验证，请先用小块废料测试。不支持彩色打印。没有远程启动或继续命令。切割、较强的雕刻以及薄于 2 mm 的材料，装载前必须确认底板上有保护垫。
 
-Off unless you set the environment variable `XTOOL_M2_JOBS=1`. Only the 20W blue laser on the flat bed is supported. Filled and photo engraving follow the commands in one job made by xTool Studio and haven't been tried on a real M2, so start with a small piece of scrap. Color printing isn't supported. There is no remote start or resume. Before loading a cut, a strong engraving, or anything on material thinner than 2 mm, you must confirm that a laser-safe pad covers the base plate.
+Off unless you set the environment variable `XTOOL_M2_JOBS=1`. Only the 20W blue laser on the flat bed is supported. Engraving follows the commands in one job made by xTool Studio. On a real M2 it has only been tried with solid squares at 240 mm/s and 0.1 mm row spacing, so start anything else, such as photos, with a small piece of scrap. Color printing isn't supported. There is no remote start or resume. Before loading a cut, a strong engraving, or anything on material thinner than 2 mm, you must confirm that a laser-safe pad covers the base plate.
 
 Jobs and material settings are remembered beside the pairing, in `~/.config/xtool-studio-mcp/`.
 
