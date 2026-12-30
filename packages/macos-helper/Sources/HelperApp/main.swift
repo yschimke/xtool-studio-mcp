@@ -10,7 +10,6 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastAction = "No commands yet"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        KeyboardLayout.shared.follow()
         item.button?.image = NSImage(systemSymbolName: "scope", accessibilityDescription: "xTool MCP Helper")
         let menu = NSMenu()
         menu.autoenablesItems = false

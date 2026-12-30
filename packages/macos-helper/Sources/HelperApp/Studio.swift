@@ -11,11 +11,11 @@ final class Studio: StudioScreen {
     private static let requirement =
         #"identifier "com.makeblock.xtool-studio" and anchor apple generic and certificate leaf[subject.OU] = "XWN8AWFG9J""#
 
-    private static let maximumNodes = 6000
+    private static let maximumNodes = 20000
     private static let maximumDepth = 80
     private static let attributes = [
         kAXRoleAttribute, kAXIdentifierAttribute, kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute,
-        kAXURLAttribute, kAXEnabledAttribute, kAXSelectedAttribute, kAXFocusedAttribute, "AXVisible", kAXChildrenAttribute
+        kAXURLAttribute, kAXEnabledAttribute, kAXSelectedAttribute, kAXFocusedAttribute, "AXVisible", kAXChildrenAttribute, "AXDOMIdentifier"
     ] as [String]
 
     private let app: NSRunningApplication
@@ -62,8 +62,6 @@ final class Studio: StudioScreen {
     }
 
     // MARK: StudioScreen
-
-    var isFrontmost: Bool { NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier }
 
     /// Nil when Studio does not answer.
     func windowTitles() -> [String?]? {
@@ -129,22 +127,15 @@ final class Studio: StudioScreen {
 
     func send(_ key: FixedKey) throws {
         try checkTime()
-        let code: CGKeyCode
-        switch key {
-        case .returnKey: code = 36
-        case .commandS:
-            guard let found = KeyboardLayout.shared.keyCodeForS else {
-                throw HelperError("key_failed", "The current keyboard layout has no S key. Save the project in Studio.")
-            }
-            code = found
-        }
+        let code: CGKeyCode = key == .tab ? 48 : 36
         for down in [true, false] {
             guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
                 throw HelperError("key_failed", "The helper could not create the key press.")
             }
-            event.flags = key == .commandS ? .maskCommand : []
+            event.flags = []
             event.postToPid(app.processIdentifier)
         }
+        settle()
     }
 
     // MARK: Reading elements
@@ -159,7 +150,7 @@ final class Studio: StudioScreen {
         elements.append(element)
         nodes.append(UINode(
             handle: elements.count - 1, depth: depth, role: values[0] as? String ?? "",
-            identifier: values[1] as? String, title: values[2] as? String, value: Self.string(values[3]),
+            identifier: values[1] as? String ?? values[11] as? String, title: values[2] as? String, value: Self.string(values[3]),
             label: values[4] as? String, url: (values[5] as? URL)?.absoluteString ?? values[5] as? String,
             enabled: values[6] as? Bool ?? true, selected: values[7] as? Bool ?? false, focused: values[8] as? Bool ?? false,
             visible: values[9] as? Bool ?? true))

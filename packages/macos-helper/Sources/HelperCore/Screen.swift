@@ -49,12 +49,11 @@ public struct UIWindow {
     }
 }
 
-public enum FixedKey { case commandS, returnKey }
+public enum FixedKey { case tab, returnKey }
 
 /// The only operations the command logic can perform, all on xTool Studio. The app implements it with the
 /// Accessibility API and tests implement it with a fake.
 public protocol StudioScreen: AnyObject {
-    var isFrontmost: Bool { get }
     /// Reads all windows again. Handles from earlier reads stop working.
     func readWindows() throws -> [UIWindow]
     func supports(_ action: String, on handle: Int) -> Bool

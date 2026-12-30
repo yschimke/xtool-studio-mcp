@@ -7,7 +7,6 @@ public struct StudioCommands {
     public init(screen: StudioScreen) { self.screen = screen }
 
     struct Document {
-        let node: UINode
         let children: [UINode]
         let path: String?
         let title: String
@@ -18,17 +17,21 @@ public struct StudioCommands {
     struct Layer {
         let name: String
         let colorIndex: Int
-        let node: UINode
+        let selected: Bool
+        /// Studio opens a layer's menu from its name, not from the row around it.
+        let label: UINode
     }
 
     private static let titleSuffix = " - xTool Studio"
+    private static let editorAddress = "atomm://renderer/editor/"
     private static let connections = [
         "connected": "connected", "已连接": "connected", "disconnected": "disconnected", "not connected": "disconnected",
         "未连接": "disconnected", "connecting": "connecting", "连接中": "connecting"
     ]
     private static let fields: [Command.Parameter: [String]] = [
-        .powerPct: ["Power", "功率"], .speedMmS: ["Speed", "速度"], .passes: ["Passes", "加工次数"]
+        .powerPct: ["Power", "功率"], .speedMmS: ["Speed", "速度"], .passes: ["Pass", "Passes", "加工次数"]
     ]
+    private static let objectListHeadings = ["object list", "对象列表"]
 
     /// Runs any command except `status`, which needs no access to Studio's controls.
     public func run(_ command: Command, processId: Int) throws -> Any {
@@ -44,17 +47,14 @@ public struct StudioCommands {
             }
         case .save(let path):
             return try withDocument(path) { document in
-                let result = try press(Self.buttons(document.children, ["Save locally", "保存到本地"]))
-                guard result == "unavailable", screen.isFrontmost, screen.isFocused(document.node.handle) else { return result }
-                try screen.send(.commandS)
-                return "invoked"
+                try press(Self.buttons(document.children, ["Save locally", "保存到本地"], iconOnly: "saveLocalBtn"))
             }
         case .selectLayer(let path, let layer):
-            return try withDocument(path) { document in
-                try press(Self.layers(document.children).filter { $0.name == layer }.map(\.node))
+            return try withLayersPanel(path) { document in
+                try press(Self.layers(document.children).filter { $0.name == layer }.map(\.label))
             }
         case .selectObject(let path, let name):
-            return try withDocument(path) { document in try press(Self.objects(document.children, named: name)) }
+            return try withLayersPanel(path) { document in try press(Self.objects(document.children, named: name)) }
         case .setParameter(let path, let parameter, let value):
             return try withDocument(path) { document in
                 let matches = Self.textFields(document.children, Self.fields[parameter] ?? [])
@@ -63,9 +63,9 @@ public struct StudioCommands {
                 return try screen.setValue(formatNumber(value), on: matches[0].handle) ? "invoked" : "unavailable"
             }
         case .moveObject(let path, let name, let layer, let colorIndex):
-            return try withDocument(path) { try move(name, to: layer, colorIndex, path: path, in: $0) }
+            return try withLayersPanel(path) { try move(name, to: layer, colorIndex, path: path, in: $0) }
         case .renameLayer(let path, let layer, let newName):
-            return try withDocument(path) { try rename(layer, to: newName, path: path, in: $0) }
+            return try withLayersPanel(path) { try rename(layer, to: newName, path: path, in: $0) }
         }
     }
 
@@ -93,7 +93,7 @@ public struct StudioCommands {
     private func rename(_ layer: String, to newName: String, path: String, in document: Document) throws -> String {
         let rows = Self.layers(document.children)
         if rows.contains(where: { $0.name == newName }) { return "name_exists" }
-        let opened = try perform("AXShowMenu", on: rows.filter { $0.name == layer }.map(\.node))
+        let opened = try perform("AXShowMenu", on: rows.filter { $0.name == layer }.map(\.label))
         guard opened == "invoked" else { return opened }
         return try withDocument(path) { document in
             let chosen = try press(document.children.filter { $0.role == "AXMenuItem" && ["Rename", "重命名"].contains($0.text) })
@@ -102,7 +102,7 @@ public struct StudioCommands {
                 let inputs = document.children.filter { $0.role == "AXTextField" && $0.value == layer && $0.focused }
                 guard inputs.count == 1 else { return "field_unavailable" }
                 let input = inputs[0].handle
-                guard try screen.setValue(newName, on: input), screen.isFrontmost, screen.isFocused(input),
+                guard try screen.setValue(newName, on: input), screen.isFocused(input),
                       screen.currentValue(of: input) == newName else { return "field_unconfirmed" }
                 try screen.send(.returnKey)
                 return "invoked"
@@ -119,38 +119,60 @@ public struct StudioCommands {
         return try body(matches[0])
     }
 
+    /// Layers and objects can only be read while Studio's Layers panel is open, so this opens it first.
+    private func withLayersPanel(_ path: String, _ body: (Document) throws -> String) throws -> String {
+        let opened = try withDocument(path) { document in
+            if Self.objectListIndex(document.children) != nil { return "open" }
+            return try press(Self.buttons(document.children, ["Layer", "Layers", "图层"], iconOnly: "layer-object"))
+        }
+        guard opened == "open" || opened == "invoked" else { return opened }
+        return try withDocument(path, body)
+    }
+
     private func press(_ nodes: [UINode]) throws -> String { try perform("AXPress", on: nodes) }
 
     private func perform(_ action: String, on nodes: [UINode]) throws -> String {
         guard nodes.count == 1 else { return nodes.isEmpty ? "unavailable" : "ambiguous" }
-        guard screen.supports(action, on: nodes[0].handle) else { return "unavailable" }
+        // Studio's rows and colour swatches are plain text to macOS: they accept a press without listing it as an action.
+        guard screen.supports(action, on: nodes[0].handle) || (action == "AXPress" && nodes[0].role == "AXStaticText") else {
+            return "unavailable"
+        }
         return try screen.perform(action, on: nodes[0].handle) ? "invoked" : "unavailable"
     }
 
     // MARK: Reading
 
+    /// Reads the open editors. Studio leaves a newly opened editor's controls out of what macOS can read until the
+    /// keyboard focus enters the page, so when the active editor is still empty this presses Tab once, which only moves the focus.
     func documents() throws -> [Document] {
-        let frontmost = screen.isFrontmost
-        return try screen.readWindows().flatMap { window -> [Document] in
-            window.nodes.indices.compactMap { index in
+        let documents = try readDocuments()
+        guard documents.contains(where: { $0.active && !Self.hasEditor($0.children) }) else { return documents }
+        try screen.send(.tab)
+        return try readDocuments()
+    }
+
+    private func readDocuments() throws -> [Document] {
+        try screen.readWindows().flatMap { window -> [Document] in
+            let pages = window.nodes.indices.filter { ["AXWebArea", "AXDocument"].contains(window.nodes[$0].role) }
+            return pages.compactMap { index in
                 let node = window.nodes[index]
-                guard node.role == "AXWebArea" || node.role == "AXDocument",
-                      let title = node.title, title.hasSuffix(Self.titleSuffix) else { return nil }
-                let children = Self.descendants(window.nodes, of: index)
-                let editor = children.contains {
-                    $0.identifier == "canvasName" || $0.identifier == "preview"
-                        || ($0.role == "AXButton" && ["Preview", "预览"].contains($0.text))
-                }
-                return Document(node: node, children: children, path: Self.projectPath(node.url ?? node.value),
+                guard let title = node.title, title.hasSuffix(Self.titleSuffix), let url = node.url ?? node.value,
+                      url.hasPrefix(Self.editorAddress) else { return nil }
+                // Every tab stays in the window, one page each. Studio keeps the one being shown last.
+                return Document(children: Self.descendants(window.nodes, of: index), path: Self.projectPath(url),
                                 title: String(title.dropLast(Self.titleSuffix.count)),
-                                active: frontmost && window.isMain && editor && node.visible,
+                                active: window.isMain && node.visible && index == pages.last,
                                 isComplete: window.isComplete)
             }
         }
     }
 
+    private static func hasEditor(_ nodes: [UINode]) -> Bool {
+        nodes.contains { $0.role == "AXButton" && ["canvasName", "preview"].contains($0.identifier) }
+    }
+
     static func projectPath(_ url: String?) -> String? {
-        guard let url, url.hasPrefix("atomm://renderer/editor/"), let query = url.firstIndex(of: "?") else { return nil }
+        guard let url, url.hasPrefix(editorAddress), let query = url.firstIndex(of: "?") else { return nil }
         let tail = url[url.index(after: query)...].prefix { $0 != "#" }
         var values: [String: String] = [:]
         for pair in tail.split(separator: "&") {
@@ -166,34 +188,54 @@ public struct StudioCommands {
         Array(nodes[(index + 1)...].prefix { $0.depth > nodes[index].depth })
     }
 
-    /// Matches on the visible label alone. An identifier could end up on a different button in a later version of Studio.
-    static func buttons(_ nodes: [UINode], _ labels: [String]) -> [UINode] {
-        nodes.filter { $0.role == "AXButton" && $0.enabled && $0.visible && labels.contains($0.text) }
+    /// Matches on the visible label. A button that shows only an icon is matched by identifier, and only while it has
+    /// no label, in case a later version of Studio uses that identifier for something else.
+    static func buttons(_ nodes: [UINode], _ labels: [String], iconOnly identifier: String? = nil) -> [UINode] {
+        nodes.filter {
+            $0.role == "AXButton" && $0.enabled && $0.visible
+                && ($0.text.isEmpty ? identifier != nil && $0.identifier == identifier : labels.contains($0.text))
+        }
     }
 
     static func previewOpen(_ document: Document) -> Bool {
         !buttons(document.children, ["3D Preview Guide", "3D预览使用指引"]).isEmpty
     }
 
+    /// Studio's number fields have no name of their own. Each follows its label, with at most a unit and a slider between.
     static func textFields(_ nodes: [UINode], _ labels: [String]) -> [UINode] {
-        nodes.filter { node in
-            node.role == "AXTextField" && [node.title, node.label].contains { $0.map(labels.contains) ?? false }
+        nodes.indices.filter { nodes[$0].role == "AXStaticText" && labels.contains(nodes[$0].text) }.compactMap { index in
+            let next = nodes[(index + 1)...].first {
+                !["AXGroup", "AXImage", "AXSlider"].contains($0.role) && !($0.role == "AXStaticText" && $0.text.hasPrefix("("))
+            }
+            return next?.role == "AXTextField" ? next : nil
         }
     }
 
     static func layers(_ nodes: [UINode]) -> [Layer] {
         nodes.indices.compactMap { index in
             guard nodes[index].role == "AXRow" || nodes[index].role == "AXOutlineRow" else { return nil }
-            let labels = descendants(nodes, of: index).filter { $0.role == "AXStaticText" && !$0.text.isEmpty }.map(\.text)
-            guard labels.count == 2, labels[0].allSatisfy({ $0.isASCII && $0.isNumber }), let color = Int(labels[0]) else { return nil }
-            return Layer(name: labels[1], colorIndex: color, node: nodes[index])
+            let labels = descendants(nodes, of: index).filter { $0.role == "AXStaticText" && !$0.text.isEmpty }
+            guard labels.count == 2, labels[0].text.allSatisfy({ $0.isASCII && $0.isNumber }), let color = Int(labels[0].text) else { return nil }
+            return Layer(name: labels[1].text, colorIndex: color, selected: nodes[index].selected, label: labels[1])
         }
     }
 
+    static func objectListIndex(_ nodes: [UINode]) -> Int? {
+        nodes.firstIndex { $0.role == "AXStaticText" && objectListHeadings.contains($0.text.lowercased()) }
+    }
+
     static func objectLabels(_ nodes: [UINode]) -> [UINode] {
-        guard let index = nodes.firstIndex(where: { $0.role == "AXStaticText" && ["Object List", "对象列表"].contains($0.text) }) else { return [] }
-        let depth = nodes[index].depth - 2
-        return nodes[(index + 1)...].prefix { $0.depth > depth }.filter { $0.role == "AXStaticText" && !$0.text.isEmpty }
+        guard let heading = objectListIndex(nodes),
+              let list = nodes[heading...].firstIndex(where: { $0.identifier == "objectScrollbarWrapper" }) else { return [] }
+        return descendants(nodes, of: list).filter { $0.role == "AXStaticText" && !$0.text.isEmpty }
+    }
+
+    /// Studio does not mark the selected row, but the settings of a single selected object are headed by its name.
+    static func selectedObjects(_ nodes: [UINode]) -> [String] {
+        let names = objectLabels(nodes).map(\.text)
+        guard let output = nodes.firstIndex(where: { $0.role == "AXStaticText" && ["Output", "输出"].contains($0.text) }),
+              let heading = nodes[..<output].last(where: { $0.role == "AXHeading" })?.text else { return [] }
+        return names.filter { $0 == heading }.count == 1 ? [heading] : []
     }
 
     static func objects(_ nodes: [UINode], named name: String) -> [UINode] { objectLabels(nodes).filter { $0.text == name } }
@@ -225,12 +267,12 @@ public struct StudioCommands {
                 "zoomPct": orNull(zoom.flatMap { Double($0.dropLast()) }),
                 "mode": orNull(after(["Mode", "模式"])), "material": orNull(after(["Material", "材料"])),
                 "layers": layers.isEmpty ? NSNull() : layers.map {
-                    ["name": $0.name, "colorIndex": $0.colorIndex, "selected": $0.node.selected] as [String: Any]
+                    ["name": $0.name, "colorIndex": $0.colorIndex, "selected": $0.selected] as [String: Any]
                 } as Any,
                 "selection": hasSelection
                     ? ["multiple": NSNull(), "boundsMm": NSNull(), "angleDeg": NSNull(), "processing": processing] as [String: Any]
                     : NSNull() as Any,
-                "selectedObjectNames": Self.objectLabels(children).filter(\.selected).map(\.text)
+                "selectedObjectNames": Self.selectedObjects(children)
             ] as [String: Any]
         ]
     }

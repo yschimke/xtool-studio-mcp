@@ -3,60 +3,79 @@ import XCTest
 
 private let path = "/Users/me/My tag.xs"
 
-/// A small Studio window. Pressing or right-clicking changes it the way Studio would.
+/// A small Studio window, laid out like Studio 1.11.9. Pressing, right-clicking or Tab changes it the way Studio would.
 private final class FakeStudio: StudioScreen {
-    var isFrontmost = true
     var isMain = true
     var isComplete = true
-    var webAreaVisible = true
-    var url = "atomm://renderer/editor/?type=localClient&path=%2FUsers%2Fme%2FMy+tag.xs"
+    var url = "atomm://renderer/editor/?path=/Users/me/My tag.xs&type=localClient&fileFormat=xs"
+    var controlsReadable = true
+    var panelOpen = true
+    var homeInFront = false
+    var saveLabel: String?
     var extra: [UINode] = []
     var actions: [String] = []
     var keys: [FixedKey] = []
     var values: [Int: String] = [:]
-    var webAreaFocused = false
     var menu: [UINode] = []
     private var nodes: [UINode] = []
 
+    private func node(_ depth: Int, _ role: String, _ text: String? = nil, id: String? = nil) -> UINode {
+        let isValue = role == "AXStaticText" || role == "AXTextField"
+        return UINode(handle: 0, depth: depth, role: role, identifier: id, title: isValue ? nil : text, value: isValue ? text : nil)
+    }
+
+    private func editor() -> [UINode] {
+        guard controlsReadable else { return [node(2, "AXGroup")] }
+        var list = [node(2, "AXButton", id: "saveLocalBtn"), node(2, "AXButton", id: "layer-object")]
+        if let saveLabel { list[0].title = saveLabel }
+        if panelOpen {
+            list += [
+                node(2, "AXHeading", "Layer"), node(3, "AXOutline"),
+                node(4, "AXRow"), node(5, "AXStaticText", "1"), node(5, "AXStaticText", "Cut"),
+                node(4, "AXRow"), node(5, "AXStaticText", "2"), node(5, "AXStaticText", "Engrave"),
+                node(5, "AXStaticText", "Object list"), node(5, "AXGroup", id: "objectScrollbarWrapper"),
+                node(8, "AXStaticText", "Outline"), node(8, "AXButton"), node(8, "AXStaticText", "Power"), node(8, "AXButton")
+            ]
+            // The heading sits beside the layer list, not inside its last row.
+            list.insert(node(3, "AXGroup"), at: list.count - 6)
+        }
+        return list + [
+            node(2, "AXTextField", "4.5"),
+            node(2, "AXStaticText", "M2"), UINode(handle: 0, depth: 2, role: "AXImage", label: "wifi"),
+            node(2, "AXStaticText", "Connected"), node(2, "AXStaticText", "85%"),
+            node(2, "AXHeading", "Outline"), node(3, "AXStaticText", "Outline"), node(2, "AXStaticText", "Output"),
+            node(2, "AXStaticText", "Power"), node(2, "AXStaticText", "(%)"), node(2, "AXSlider"), node(3, "AXTextField", "40"),
+            node(2, "AXStaticText", "Pass"), node(3, "AXTextField", "1"),
+            node(2, "AXButton", "Preview", id: "preview"), node(2, "AXButton", "Framing"), node(2, "AXButton", "Process")
+        ]
+    }
+
     func readWindows() -> [UIWindow] {
         var list = [
-            UINode(handle: 0, depth: 0, role: "AXWindow", title: "xTool Studio"),
-            UINode(handle: 0, depth: 1, role: "AXWebArea", title: "My tag - xTool Studio", url: url, focused: webAreaFocused, visible: webAreaVisible),
-            UINode(handle: 0, depth: 2, role: "AXStaticText", value: "M2"),
-            UINode(handle: 0, depth: 2, role: "AXImage", label: "wifi"),
-            UINode(handle: 0, depth: 2, role: "AXStaticText", value: "Connected"),
-            UINode(handle: 0, depth: 2, role: "AXStaticText", value: "85%"),
-            UINode(handle: 0, depth: 2, role: "AXButton", identifier: "preview", title: "Preview"),
-            UINode(handle: 0, depth: 2, role: "AXButton", title: "Start"),
-            UINode(handle: 0, depth: 2, role: "AXTextField", value: "40", label: "Power"),
-            UINode(handle: 0, depth: 2, role: "AXRow", title: "row", selected: true),
-            UINode(handle: 0, depth: 3, role: "AXStaticText", value: "1"),
-            UINode(handle: 0, depth: 3, role: "AXStaticText", value: "Cut"),
-            UINode(handle: 0, depth: 2, role: "AXRow", title: "row"),
-            UINode(handle: 0, depth: 3, role: "AXStaticText", value: "2"),
-            UINode(handle: 0, depth: 3, role: "AXStaticText", value: "Engrave"),
-            UINode(handle: 0, depth: 3, role: "AXGroup"),
-            UINode(handle: 0, depth: 4, role: "AXStaticText", value: "Object List"),
-            UINode(handle: 0, depth: 4, role: "AXStaticText", value: "Outline")
+            node(0, "AXWindow", "xTool Studio"),
+            // Another open tab. Its controls stay readable while it is behind.
+            UINode(handle: 0, depth: 1, role: "AXWebArea", title: "Other - xTool Studio",
+                   url: "atomm://renderer/editor/?path=/Users/me/Other.xs&type=localClient"),
+            node(2, "AXButton", "Preview", id: "preview"),
+            UINode(handle: 0, depth: 1, role: "AXWebArea", title: "My tag - xTool Studio", url: url)
         ]
-        list.remove(at: 15) // Keep the object list out of the layer row above.
-        list[15].depth = 5; list[16].depth = 5
-        list.insert(UINode(handle: 0, depth: 2, role: "AXGroup"), at: 15)
-        list += menu + extra
+        list += editor() + menu + extra
+        if homeInFront { list.append(UINode(handle: 0, depth: 1, role: "AXWebArea", title: "xTool Studio", url: "atomm://renderer/home")) }
         for index in list.indices { list[index].handle = index }
         nodes = list
         return [UIWindow(nodes: list, isMain: isMain, isComplete: isComplete)]
     }
 
-    func supports(_ action: String, on handle: Int) -> Bool { true }
+    func supports(_ action: String, on handle: Int) -> Bool { action != "AXPress" || nodes[handle].role != "AXStaticText" }
     func perform(_ action: String, on handle: Int) -> Bool {
-        actions.append("\(action) \(nodes[handle].role) \(nodes[handle].text)")
+        actions.append("\(action) \(nodes[handle].role) \(nodes[handle].text.isEmpty ? nodes[handle].identifier ?? "" : nodes[handle].text)")
+        if nodes[handle].identifier == "layer-object" { panelOpen = true }
         if action == "AXShowMenu" {
             menu = [
                 UINode(handle: 0, depth: 2, role: "AXMenuItem", title: "Rename"),
-                UINode(handle: 0, depth: 2, role: "AXMenuItem", title: "Move to layer"),
-                UINode(handle: 0, depth: 3, role: "AXButton", title: "1"),
-                UINode(handle: 0, depth: 3, role: "AXButton", title: "2")
+                UINode(handle: 0, depth: 2, role: "AXMenuItem", title: "Move to 1 2"),
+                UINode(handle: 0, depth: 3, role: "AXStaticText", value: "1"),
+                UINode(handle: 0, depth: 3, role: "AXStaticText", value: "2")
             ]
         } else if nodes[handle].text == "Rename" {
             menu = [UINode(handle: 0, depth: 2, role: "AXTextField", value: "Cut", focused: true)]
@@ -66,7 +85,7 @@ private final class FakeStudio: StudioScreen {
     func setValue(_ value: String, on handle: Int) -> Bool { values[handle] = value; actions.append("set \(value)"); return true }
     func currentValue(of handle: Int) -> String? { values[handle] ?? nodes[handle].value }
     func isFocused(_ handle: Int) -> Bool { nodes[handle].focused }
-    func send(_ key: FixedKey) { keys.append(key) }
+    func send(_ key: FixedKey) { keys.append(key); if key == .tab { controlsReadable = true } }
 }
 
 final class CommandTests: XCTestCase {
@@ -77,16 +96,20 @@ final class CommandTests: XCTestCase {
 
     func testSnapshot() throws {
         let editors = try XCTUnwrap(StudioCommands(screen: studio).run(.snapshot, processId: 7) as? [[String: Any]])
-        XCTAssertEqual(editors.count, 1)
-        XCTAssertEqual(editors[0]["projectPath"] as? String, path)
-        XCTAssertEqual(editors[0]["title"] as? String, "My tag")
-        XCTAssertEqual(editors[0]["device"] as? String, "M2")
-        XCTAssertEqual(editors[0]["connection"] as? String, "connected")
-        let canvas = try XCTUnwrap(editors[0]["canvas"] as? [String: Any])
+        XCTAssertEqual(editors.count, 2)
+        XCTAssertEqual(editors[0]["active"] as? Bool, false)
+        XCTAssertEqual(editors[1]["active"] as? Bool, true)
+        XCTAssertEqual(editors[1]["projectPath"] as? String, path)
+        XCTAssertEqual(editors[1]["title"] as? String, "My tag")
+        XCTAssertEqual(editors[1]["device"] as? String, "M2")
+        XCTAssertEqual(editors[1]["connection"] as? String, "connected")
+        let canvas = try XCTUnwrap(editors[1]["canvas"] as? [String: Any])
         XCTAssertEqual(canvas["zoomPct"] as? Double, 85)
         XCTAssertEqual((canvas["layers"] as? [[String: Any]])?.compactMap { $0["name"] as? String }, ["Cut", "Engrave"])
         let selection = try XCTUnwrap(canvas["selection"] as? [String: Any])
         XCTAssertEqual((selection["processing"] as? [String: Any])?["powerPct"] as? Double, 40)
+        XCTAssertEqual((selection["processing"] as? [String: Any])?["passes"] as? Double, 1)
+        XCTAssertEqual(canvas["selectedObjectNames"] as? [String], ["Outline"])
         XCTAssertTrue(JSONSerialization.isValidJSONObject(editors))
         XCTAssertEqual(studio.actions, [])
     }
@@ -96,13 +119,13 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(try run(.selectLayer(path: path, layer: "Engrave")), "invoked")
         XCTAssertEqual(try run(.selectObject(path: path, name: "Outline")), "invoked")
         XCTAssertEqual(try run(.setParameter(path: path, parameter: .powerPct, value: 55)), "invoked")
-        XCTAssertEqual(studio.actions, ["AXPress AXButton Preview", "AXPress AXRow row", "AXPress AXStaticText Outline", "set 55"])
+        XCTAssertEqual(studio.actions, ["AXPress AXButton Preview", "AXPress AXStaticText Engrave", "AXPress AXStaticText Outline", "set 55"])
         XCTAssertEqual(studio.keys, [])
     }
 
     func testMultiStepEdits() throws {
         XCTAssertEqual(try run(.moveObject(path: path, name: "Outline", layer: "Engrave", colorIndex: 2)), "invoked")
-        XCTAssertEqual(studio.actions.last, "AXPress AXButton 2")
+        XCTAssertEqual(studio.actions.last, "AXPress AXStaticText 2")
         studio.menu = []
         XCTAssertEqual(try run(.renameLayer(path: path, layer: "Cut", newName: "Outer")), "invoked")
         XCTAssertEqual(studio.actions.last, "set Outer")
@@ -111,17 +134,20 @@ final class CommandTests: XCTestCase {
 
     /// A client cannot reach Studio's Start button by using its label as a name.
     func testNamesCannotReachOtherButtons() throws {
-        XCTAssertEqual(try run(.selectObject(path: path, name: "Start")), "unavailable")
-        XCTAssertEqual(try run(.selectLayer(path: path, layer: "Start")), "unavailable")
-        XCTAssertEqual(try run(.moveObject(path: path, name: "Start", layer: "Cut", colorIndex: 1)), "unavailable")
+        XCTAssertEqual(try run(.selectObject(path: path, name: "Process")), "unavailable")
+        XCTAssertEqual(try run(.selectLayer(path: path, layer: "Process")), "unavailable")
+        XCTAssertEqual(try run(.moveObject(path: path, name: "Process", layer: "Cut", colorIndex: 1)), "unavailable")
         XCTAssertEqual(studio.actions, [])
     }
 
-    func testRefusesOtherProjectsAndBackgroundWindows() throws {
+    func testRefusesTabsThatAreNotShowing() throws {
         XCTAssertEqual(try run(.openPreview(path: "/Users/me/Other.xs")), "project_not_active")
-        studio.isFrontmost = false
+        studio.isMain = false
         XCTAssertEqual(try run(.openPreview(path: path)), "project_not_active")
-        studio.isFrontmost = true
+        studio.isMain = true
+        studio.homeInFront = true
+        XCTAssertEqual(try run(.openPreview(path: path)), "project_not_active")
+        studio.homeInFront = false
         studio.url = "https://example.com/?type=localClient&path=%2FUsers%2Fme%2FMy+tag.xs"
         XCTAssertEqual(try run(.openPreview(path: path)), "project_not_active")
         XCTAssertEqual(studio.actions, [])
@@ -129,15 +155,12 @@ final class CommandTests: XCTestCase {
 
     /// Even if a later Studio reuses the Preview button's identifier for something else.
     func testAnIdentifierAloneIsNotEnoughToPressAButton() throws {
-        studio.extra = [UINode(handle: 0, depth: 2, role: "AXButton", identifier: "preview", title: "Start")]
+        studio.extra = [UINode(handle: 0, depth: 2, role: "AXButton", identifier: "preview", title: "Process")]
         XCTAssertEqual(try run(.openPreview(path: path)), "invoked")
         XCTAssertEqual(studio.actions, ["AXPress AXButton Preview"])
     }
 
-    func testRefusesHiddenTabsAndIncompleteReadings() throws {
-        studio.webAreaVisible = false
-        XCTAssertEqual(try run(.openPreview(path: path)), "project_not_active")
-        studio.webAreaVisible = true
+    func testRefusesIncompleteReadings() throws {
         studio.isComplete = false
         XCTAssertThrowsError(try run(.openPreview(path: path))) { XCTAssertEqual(($0 as? HelperError)?.code, "incomplete") }
         XCTAssertNoThrow(try StudioCommands(screen: studio).run(.snapshot, processId: 7))
@@ -150,11 +173,25 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(studio.actions, [])
     }
 
-    func testSaveOnlyTypesWhenTheEditorHasFocus() throws {
-        XCTAssertEqual(try run(.save(path: path)), "unavailable")
-        studio.webAreaFocused = true
+    func testMovesFocusIntoAnEditorItCannotReadYet() throws {
+        studio.controlsReadable = false
+        XCTAssertEqual(try run(.openPreview(path: path)), "invoked")
+        XCTAssertEqual(try run(.openPreview(path: path)), "invoked")
+        XCTAssertEqual(studio.keys, [.tab])
+    }
+
+    func testOpensTheLayersPanelWhenItIsClosed() throws {
+        studio.panelOpen = false
+        XCTAssertEqual(try run(.selectObject(path: path, name: "Outline")), "invoked")
+        XCTAssertEqual(studio.actions, ["AXPress AXButton layer-object", "AXPress AXStaticText Outline"])
+    }
+
+    func testSavePressesTheIconOnlyWhileItHasNoOtherLabel() throws {
         XCTAssertEqual(try run(.save(path: path)), "invoked")
-        XCTAssertEqual(studio.keys, [.commandS])
+        XCTAssertEqual(studio.actions, ["AXPress AXButton saveLocalBtn"])
+        studio.saveLabel = "Process"
+        XCTAssertEqual(try run(.save(path: path)), "unavailable")
+        XCTAssertEqual(studio.keys, [])
     }
 }
 
