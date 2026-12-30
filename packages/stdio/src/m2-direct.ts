@@ -1,7 +1,7 @@
 /**
  * Read-only network client for the xTool M2. It pairs with the laser and reads its status without xTool Studio.
  *
- * Safety: `read` is the only method that sends anything. It always sends GET, and only to a path in `reads`.
+ * Safety: `read` is the only method here that sends anything. It always sends GET, and only to a path in `reads`.
  * Nothing here can move the head, fire the laser, change a setting, or upload a file. Keep it that way.
  *
  * The protocol follows the community notes at https://github.com/thecodingdad/ha-xtool/blob/main/docs/PROTOCOL.md.
@@ -40,19 +40,22 @@ export function crc16(data: Uint8Array): number {
 }
 
 export function encodeFrame(message: unknown): Buffer {
-  const payload = Buffer.from(JSON.stringify(message));
+  return encodePayload(jsonFrame, Buffer.from(JSON.stringify(message)));
+}
+
+export function encodePayload(type: number, payload: Buffer): Buffer {
   const header = Buffer.alloc(10);
   header.writeUInt16BE(0xbabe, 0);
   header.writeUIntBE(payload.length, 2, 3);
-  header.writeUInt8(jsonFrame, 5);
+  header.writeUInt8(type, 5);
   header.writeUInt16BE(crc16(payload), 6);
   header.writeUInt16BE(crc16(header.subarray(0, 8)), 8);
   return Buffer.concat([header, payload]);
 }
 
-/** Take every complete JSON message from the buffer, skipping bytes that fail their checksum. */
-export function decodeFrames(buffer: Buffer): { messages: unknown[]; rest: Buffer } {
-  const messages: unknown[] = [];
+/** Take every complete frame from the buffer, skipping bytes that fail their checksum. */
+export function splitFrames(buffer: Buffer): { frames: { type: number; payload: Buffer }[]; rest: Buffer } {
+  const frames: { type: number; payload: Buffer }[] = [];
   let at = 0;
   while (buffer.length - at >= 10) {
     const length = buffer.readUIntBE(at + 2, 3);
@@ -69,22 +72,59 @@ export function decodeFrames(buffer: Buffer): { messages: unknown[]; rest: Buffe
       continue;
     }
     at += 10 + length;
-    if ((type & 0x7f) !== jsonFrame) continue;
+    frames.push({ type: type & 0x7f, payload });
+  }
+  return { frames, rest: buffer.subarray(at) };
+}
+
+/** Take every complete JSON message from the buffer. */
+export function decodeFrames(buffer: Buffer): { messages: unknown[]; rest: Buffer } {
+  const { frames, rest } = splitFrames(buffer);
+  const messages: unknown[] = [];
+  for (const { type, payload } of frames) {
+    if (type !== jsonFrame) continue;
     try {
       messages.push(JSON.parse(payload.toString("utf8")));
     } catch {
       // A frame that isn't JSON carries nothing this client reads.
     }
   }
-  return { messages, rest: buffer.subarray(at) };
+  return { messages, rest };
 }
 
-type Reply = { code: number; data: Record<string, unknown>; message: string };
-const record = (value: unknown): Record<string, unknown> =>
+export type Reply = { code: number; data: Record<string, unknown>; message: string };
+export const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
 const text = (value: unknown) => typeof value === "string" && value ? value : undefined;
 
-class M2Connection {
+/** Open one of the laser's channels. With `fingerprint`, refuse a machine whose certificate isn't the paired one. */
+export function openSocket(
+  host: string, port: number, id: number, channel: "instruction" | "file_stream", fingerprint?: string
+): Promise<{ socket: WebSocket; seen: string }> {
+  return new Promise((resolve, reject) => {
+    // The laser's certificate is signed by xTool's private authority, so it can't be checked the usual way.
+    const socket = new WebSocket(`wss://${host}:${port}/websocket?id=${id}&function=${channel}`, {
+      rejectUnauthorized: false, handshakeTimeout: 5000, maxPayload: maxFrameBytes, followRedirects: false
+    });
+    let seen = "";
+    socket.once("upgrade", response => {
+      seen = (response.socket as TLSSocket).getPeerCertificate().fingerprint256 ?? "";
+    });
+    socket.once("error", error => reject(new Error(
+      `Could not reach the laser at ${host}. Check that it is on and on this network. (${error.message})`)));
+    socket.once("open", () => {
+      if (!seen || (fingerprint && fingerprint !== seen)) {
+        socket.terminate();
+        reject(new Error(`The machine at ${host} is not the laser that was paired. Nothing was sent to it. ` +
+          "If the laser was replaced or reset, run m2_pair again with forget set to true."));
+        return;
+      }
+      resolve({ socket, seen });
+    });
+  });
+}
+
+export class M2Connection {
   /** Last mode the laser announced by itself, such as "Idle". */
   mode: string | undefined;
   private buffer: Buffer = Buffer.alloc(0);
@@ -93,7 +133,7 @@ class M2Connection {
   private sessionToken: string | undefined;
   private heartbeat: NodeJS.Timeout | undefined;
 
-  private constructor(private readonly socket: WebSocket, readonly fingerprint: string) {
+  constructor(private readonly socket: WebSocket, readonly fingerprint: string) {
     socket.on("message", (data, isBinary) => {
       if (!isBinary) return;
       const { messages, rest } = decodeFrames(Buffer.concat([this.buffer, data as Buffer]));
@@ -106,31 +146,12 @@ class M2Connection {
   }
 
   /** Connect. With `fingerprint`, refuse a machine whose certificate isn't the one seen when pairing. */
-  static open(host: string, port: number, fingerprint?: string): Promise<M2Connection> {
-    return new Promise((resolve, reject) => {
-      // The laser's certificate is signed by xTool's private authority, so it can't be checked the usual way.
-      const socket = new WebSocket(`wss://${host}:${port}/websocket?id=${Date.now()}&function=instruction`, {
-        rejectUnauthorized: false, handshakeTimeout: 5000, maxPayload: maxFrameBytes, followRedirects: false
-      });
-      let seen = "";
-      socket.once("upgrade", response => {
-        seen = (response.socket as TLSSocket).getPeerCertificate().fingerprint256 ?? "";
-      });
-      socket.once("error", error => reject(new Error(
-        `Could not reach the laser at ${host}. Check that it is on and on this network. (${error.message})`)));
-      socket.once("open", () => {
-        if (!seen || (fingerprint && fingerprint !== seen)) {
-          socket.terminate();
-          reject(new Error(`The machine at ${host} is not the laser that was paired. Nothing was sent to it. ` +
-            "If the laser was replaced or reset, run m2_pair again with forget set to true."));
-          return;
-        }
-        resolve(new M2Connection(socket, seen));
-      });
-    });
+  static async open(host: string, port: number, fingerprint?: string): Promise<M2Connection> {
+    const { socket, seen } = await openSocket(host, port, Date.now(), "instruction", fingerprint);
+    return new M2Connection(socket, seen);
   }
 
-  private receive(message: Record<string, unknown>) {
+  protected receive(message: Record<string, unknown>) {
     const data = record(message.data);
     if (message.type === "response") {
       const id = Number(message.transactionId ?? data.transactionId);
@@ -151,20 +172,27 @@ class M2Connection {
     this.waiting.clear();
   }
 
-  private read(name: Read, data: Record<string, unknown> = {}, timeoutMs = 5000): Promise<Reply> {
+  protected read(name: Read, data: Record<string, unknown> = {}, timeoutMs = 5000): Promise<Reply> {
+    return this.request("GET", reads[name], data, {}, timeoutMs, name === "ping" ? pingId : undefined);
+  }
+
+  /** Subclasses that send more than reads must keep their own list of what they may send. */
+  protected request(
+    method: string, url: string, data: Record<string, unknown>, params: Record<string, unknown>, timeoutMs: number,
+    transactionId = this.nextId++
+  ): Promise<Reply> {
     if (this.socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error("The laser closed the connection."));
-    const transactionId = name === "ping" ? pingId : this.nextId++;
     return new Promise<Reply>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.waiting.delete(transactionId);
-        reject(new Error(`The laser did not answer ${reads[name]} in time.`));
+        reject(new Error(`The laser did not answer ${url} in time.`));
       }, timeoutMs);
       this.waiting.set(transactionId, {
         resolve: reply => { clearTimeout(timer); resolve(reply); },
         reject: error => { clearTimeout(timer); reject(error); }
       });
       this.socket.send(encodeFrame({
-        type: "request", method: "GET", url: reads[name], params: {}, data, timestamp: Date.now(), transactionId,
+        type: "request", method, url, params, data, timestamp: Date.now(), transactionId,
         ...(this.sessionToken ? { sessionToken: this.sessionToken } : {})
       }));
     });
@@ -313,13 +341,22 @@ export async function pairM2(
     : "The button on the laser was not pressed in time.") + (windowsMissed ? ` The laser stopped waiting ${windowsMissed} time(s).` : ""));
 }
 
-export async function readM2Status({ host }: { host?: string }, options: M2Options = {}) {
+export type PairedLaser = { socket: WebSocket; id: number; host: string; port: number; fingerprint: string };
+
+/** Sign in to a paired laser, run `task`, then disconnect. `connect` lets a caller bring its own connection class. */
+export async function withPairedLaser<Laser extends M2Connection, Result>(
+  host: string | undefined, options: M2Options, connect: (paired: PairedLaser) => Laser,
+  task: (laser: Laser, host: string) => Promise<Result>
+): Promise<Result> {
   const path = options.storePath ?? defaultStore();
   const store = await loadStore(path);
   const target = chooseHost(host, store);
   const saved = store.lasers[target];
   if (!saved) throw new Error(`This server is not paired with the laser at ${target}. Run m2_pair first.`);
-  const laser = await M2Connection.open(target, options.port ?? 28900, saved.fingerprint);
+  const port = options.port ?? 28900;
+  const id = Date.now();
+  const { socket } = await openSocket(target, port, id, "instruction", saved.fingerprint);
+  const laser = connect({ socket, id, host: target, port, fingerprint: saved.fingerprint });
   try {
     const { code, token } = await laser.signIn(saved.token);
     if (code === 406) throw new Error("The laser no longer accepts this pairing. Run m2_pair again.");
@@ -328,6 +365,15 @@ export async function readM2Status({ host }: { host?: string }, options: M2Optio
       store.lasers[target] = { ...saved, token };
       await saveStore(path, store);
     }
+    return await task(laser, target);
+  } finally {
+    laser.close();
+  }
+}
+
+export async function readM2Status({ host }: { host?: string }, options: M2Options = {}) {
+  const connect = ({ socket, fingerprint }: PairedLaser) => new M2Connection(socket, fingerprint);
+  return withPairedLaser(host, options, connect, async (laser, target) => {
     const { readings, unavailable } = await laser.status();
     const lid = record(readings.lid).state;
     return {
@@ -338,7 +384,5 @@ export async function readM2Status({ host }: { host?: string }, options: M2Optio
       readings,
       ...(Object.keys(unavailable).length ? { unavailable } : {})
     };
-  } finally {
-    laser.close();
-  }
+  });
 }

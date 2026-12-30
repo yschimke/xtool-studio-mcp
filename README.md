@@ -159,6 +159,18 @@ The response lists closed and open projects in `closed` and `remaining`. If the 
 
 These tools don't use Studio. They send only read requests from a fixed list, so they can't move the head, fire the laser, start a job, or change a setting. Pass the laser's IPv4 address the first time, or set `XTOOL_M2_HOST`. The pairing is saved in `~/.config/xtool-studio-mcp/m2.json`, readable only by you. The protocol is unofficial, and a firmware update may break it. It follows the [community notes](https://github.com/thecodingdad/ha-xtool/blob/main/docs/PROTOCOL.md).
 
+### 直连 M2 发送任务 · Direct M2 jobs, off by default
+
+| 工具 / Tool | 中文 | English |
+| --- | --- | --- |
+| `m2_plan_job` | 将 SVG 轮廓规划为 20W 切割任务并生成位置预览，不连接机器 | Plan a 20W cut from an SVG's outlines and save a picture of where it lands. Contacts nothing |
+| `m2_load_job` | 移动激光头测量材料高度，然后将任务装载到 M2 等待。必须由现场人员按机器按钮启动 | Move the head to measure the material, then leave the job waiting on the M2. Someone at the laser starts it with its button |
+| `m2_cancel_job` | 停止并卸载 M2 上等待或运行中的任务 | Stop and unload the job waiting or running on the M2 |
+
+默认关闭，设置环境变量 `XTOOL_M2_JOBS=1` 后启用。仅支持 20W 蓝光激光头在平台上沿线切割，不支持填充雕刻和图片。没有远程启动命令。
+
+Off unless you set the environment variable `XTOOL_M2_JOBS=1`. Only line cuts with the 20W blue laser on the flat bed are supported, not filled engraving or images. There is no remote start.
+
 ### 本地文件 · Local project files
 
 | 工具 / Tool | 中文 | English |

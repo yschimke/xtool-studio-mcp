@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { pairM2, readM2Status, type M2Options } from "./m2-direct.js";
+import { cancelM2Job, loadM2Job, planM2Job } from "./m2-send.js";
 
 const host = z.string().optional()
   .describe("The laser's IPv4 address on the local network. Omit to use XTOOL_M2_HOST or the last laser paired.");
@@ -30,4 +31,42 @@ export function registerM2Tools(server: McpServer, options: M2Options = {}): voi
     inputSchema: { host },
     annotations: { readOnlyHint: true, openWorldHint: true }
   }, args => run(() => readM2Status(args, options)));
+}
+
+/** Off unless the user sets XTOOL_M2_JOBS=1, because these tools move the laser head and load jobs. */
+export function registerM2JobTools(server: McpServer, options: M2Options = {}): void {
+  if (process.env.XTOOL_M2_JOBS !== "1") return;
+
+  server.registerTool("m2_plan_job", {
+    description: "Plan a cut for an xTool M2 with the 20W blue laser from an SVG's outlines, and save a picture of where it lands on the bed. Contacts nothing. It cuts along every line; filled engraving and images aren't supported, so use xTool Studio for those. Place small jobs near a corner or edge of the sheet, not its middle, so the rest stays usable. Show the user the picture, position, power, speed and passes before loading it.",
+    inputSchema: {
+      svgPath: z.string().describe("Absolute path to an SVG drawn in millimeters."),
+      previewPath: z.string().describe("Absolute path for the new preview .svg."),
+      leftMm: z.number().min(0).max(432).describe("Distance from the bed's left edge to the design's left edge."),
+      topMm: z.number().min(0).max(339).describe("Distance from the bed's back edge to the design's top edge."),
+      powerPercent: z.number().min(1).max(100),
+      speedMmS: z.number().min(2).max(200),
+      passes: z.number().int().min(1).max(10).default(1)
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+  }, args => run(() => planM2Job(args)));
+
+  server.registerTool("m2_load_job", {
+    description: "Load a planned cut onto a paired xTool M2. This MOVES the laser head to measure the material's height, with the beam off, then leaves the job waiting. It never starts the job: someone standing at the laser starts it with its button. Call only after the user has approved this exact plan, and has confirmed that the base plate is covered and the material is in place. Never infer those confirmations.",
+    inputSchema: {
+      host,
+      planId: z.string().uuid(),
+      measureXMm: z.number().min(0).max(432).describe("Where to measure, from the bed's left edge. Must be solid material, not a hole or a fixture."),
+      measureYMm: z.number().min(0).max(339).describe("Where to measure, from the bed's back edge."),
+      basePlateCovered: z.literal(true).describe("The user confirmed that a laser-safe pad covers the base plate under the whole cut."),
+      userApprovedPlan: z.literal(true).describe("The user saw this plan's position and settings and said to load it.")
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+  }, args => run(() => loadM2Job(args, options)));
+
+  server.registerTool("m2_cancel_job", {
+    description: "Stop and unload whatever job a paired xTool M2 has waiting or running, including one sent by xTool Studio. In an emergency, tell the user to open the lid instead of waiting for this.",
+    inputSchema: { host },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true }
+  }, args => run(() => cancelM2Job(args, options)));
 }
