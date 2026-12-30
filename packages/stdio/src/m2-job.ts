@@ -151,9 +151,41 @@ export function checkSize(job: Operation[]) {
 
 const joules = ({ powerPercent, speedMmS, passes }: Settings) => laserWatts * powerPercent / 100 / speedMmS * passes;
 
+/** The most times any stretch of these lines is burned in one pass, such as an edge two shapes share. Mere crossings don't count. */
+function mostRepeats(lines: Point[][]): number {
+  const [step, cell, stretch] = [0.1, 0.2, 4];
+  const visits = new Map<string, number>();
+  let most = 1;
+  for (const line of lines) {
+    let last = "";
+    let recent: number[] = [];
+    line.slice(1).forEach((b, i) => {
+      const a = line[i]!;
+      const steps = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / step));
+      for (let n = 0; n <= steps; n++) {
+        const at = [0, 1].map(axis => Math.round((a[axis]! + (b[axis]! - a[axis]!) * n / steps) / cell)).join();
+        if (at === last) continue;
+        last = at;
+        const before = visits.get(at) ?? 0;
+        visits.set(at, before + 1);
+        recent = [...recent.slice(1 - stretch), before];
+        if (recent.length === stretch) most = Math.max(most, Math.min(...recent) + 1);
+      }
+    });
+  }
+  return most;
+}
+
 /** Energy the hardest-hit spot can get per mm of line, counting steps that overlap. In J/mm: the 3 mm plywood cut was 2.5. */
 export function peakEnergy(job: Operation[]): number {
-  const steps = job.map(({ lines, settings }) => ({ box: boxOf(lines), energy: joules(settings) }));
+  const steps = job.map(({ lines, rows, settings }) => {
+    // Give every step some size, as a straight line's box has no width or no height and would overlap nothing.
+    const { left, top, right, bottom } = boxOf(lines);
+    return {
+      box: { left: left - 0.1, top: top - 0.1, right: right + 0.1, bottom: bottom + 0.1 },
+      energy: joules(settings) * (rows ? 1 : mostRepeats(lines))
+    };
+  });
   return Math.max(...steps.map(({ box }) => steps.filter(({ box: other }) => overlaps(box, other)).reduce((sum, { energy }) => sum + energy, 0)));
 }
 

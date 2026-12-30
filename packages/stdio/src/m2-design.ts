@@ -68,7 +68,7 @@ function pathOf(tag: string, a: Record<string, string>): string {
 
 const ignored = new Set(["title", "desc", "metadata", "defs", "sodipodi:namedview"]);
 const drawn = new Set(["path", "line", "polyline", "polygon", "circle", "ellipse", "rect"]);
-const inherited = ["fill", "stroke", "stroke-width", "fill-rule", "display", "visibility"];
+const inherited = ["fill", "stroke", "stroke-width", "fill-rule", "display", "visibility", "fill-opacity", "stroke-opacity"];
 
 /** Every visible shape in an SVG, in millimeters. Refuses anything it would draw wrongly. */
 export function readSvg(svg: string): Shape[] {
@@ -91,6 +91,12 @@ export function readSvg(svg: string): Shape[] {
       tag: tag!, style: { ...parent.style }, transforms: [...parent.transforms], skip: parent.skip || ignored.has(tag!)
     };
     for (const name of inherited) if (a[name] !== undefined && a[name] !== "inherit") level.style[name] = a[name];
+    const visible = (name: string, value: string | undefined) => {
+      const amount = value === undefined ? 1 : Number(value.trim().replace(/^([\d.]+)%$/, (_, n) => String(Number(n) / 100)));
+      if (amount !== 0 && amount !== 1 && !level.skip) throw new Error(`The SVG has a part-transparent shape (${name}), which a laser can't draw. Make it solid or remove it.`);
+      return amount !== 0;
+    };
+    if (a.opacity !== undefined && !visible("opacity", a.opacity)) level.skip = true;
     if (!single) stack.push(level);
     if (level.skip) continue;
     for (const name of ["clip-path", "mask", "filter", "class", "stroke-dasharray"]) {
@@ -122,13 +128,15 @@ export function readSvg(svg: string): Shape[] {
     const [o, u, v] = [...probe.matchAll(/-?[\d.]+(?:e-?\d+)?/g)].map(Number).reduce<number[][]>((all, n, i) => (i % 2 ? all[all.length - 1]!.push(n) : all.push([n]), all), []);
     const area = Math.abs((u![0]! - o![0]!) * (v![1]! - u![1]!) - (u![1]! - o![1]!) * (v![0]! - u![0]!));
     shapes.push({
-      lines: flatten(path), fill: normalizeColor(level.style.fill), stroke: normalizeColor(level.style.stroke),
+      lines: flatten(path),
+      fill: visible("fill-opacity", level.style["fill-opacity"]) ? normalizeColor(level.style.fill) : undefined,
+      stroke: visible("stroke-opacity", level.style["stroke-opacity"]) ? normalizeColor(level.style.stroke) : undefined,
       strokeWidth: number(level.style["stroke-width"], 1) * Math.sqrt(area), evenOdd: level.style["fill-rule"] === "evenodd"
     });
   }
   if (scale === undefined) throw new Error("This isn't an SVG drawing.");
   if (stack.length !== 1) throw new Error("The SVG is cut off.");
-  return shapes;
+  return shapes.filter(({ fill, stroke }) => fill || stroke);
 }
 
 /** The area a stroke covers: a strip along each piece, with round joins. */

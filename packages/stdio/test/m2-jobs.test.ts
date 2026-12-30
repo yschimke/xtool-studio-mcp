@@ -10,7 +10,7 @@ import { after, before, test } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
 import { encodeFrame, encodePayload, pairM2, splitFrames } from "../src/m2-direct.js";
 import { fillRows, photoRows, placeJob, readLayers, readSvg, type Layer } from "../src/m2-design.js";
-import { allLines, boxOf, buildGcode, checkGcode, estimateSeconds, order, type Operation, type Point } from "../src/m2-job.js";
+import { allLines, boxOf, buildGcode, checkGcode, estimateSeconds, order, peakEnergy, type Operation, type Point } from "../src/m2-job.js";
 import { readCamera, toPhoto } from "../src/m2-camera.js";
 import { cancelM2Job, filmM2Job, loadM2Job, pauseM2Job, photoM2, planM2Job, planM2TestGrid, repeatM2Job, watchM2Job } from "../src/m2-send.js";
 import { findSpot, listJobs, listSettings, saveSettings } from "../src/m2-store.js";
@@ -308,6 +308,29 @@ test("anything that could reach the base plate needs a pad", async () => {
   } finally {
     await m2.stop();
   }
+});
+
+test("counts the energy of straight, shared and retraced lines", () => {
+  const score = (...lines: Point[][]): Operation => ({ kind: "score", lines, settings });
+  const near = (job: Operation[], want: number) => assert.ok(Math.abs(peakEnergy(job) - want) < 1e-9, `${peakEnergy(job)} is not ${want}`);
+  const across: Point[] = [[10, 30], [50, 30]];
+  const down: Point[] = [[30, 10], [30, 50]];
+  near([score(across)], 2.5);
+  near([score(down)], 2.5);
+  near([score(across), score(across)], 5);
+  near([score(across), score([[10, 60], [50, 60]])], 2.5);
+  near([score(across, down)], 2.5);
+  near([score([[10, 30], [50, 30], [10, 30]])], 5);
+  const box = (x: number): Point[] => [[x, 0], [x + 10, 0], [x + 10, 10], [x, 10], [x, 0]];
+  near([score(box(0))], 2.5);
+  near([score(box(0), box(10))], 5);
+});
+
+test("leaves out invisible shapes and refuses part-transparent ones", () => {
+  const shapes = readSvg(svg('<g opacity="0"><path d="M0 0h5"/></g><path style="opacity:0" d="M0 0h5"/><path fill="none" d="M0 0h5"/>' +
+    '<path opacity="1" fill-opacity="0" stroke="red" d="M0 0h5v5z"/>'));
+  assert.deepEqual(shapes.map(({ fill, stroke }) => [fill, stroke]), [[undefined, "#ff0000"]]);
+  for (const bad of ['<path opacity="0.5" d="M0 0h1"/>', '<path style="fill-opacity:50%" d="M0 0h1"/>']) assert.throws(() => readSvg(svg(bad)), /part-transparent/);
 });
 
 test("refuses material that isn't there, and measuring beside it", async () => {
