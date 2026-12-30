@@ -148,6 +148,17 @@ The response lists closed and open projects in `closed` and `remaining`. If the 
 | `studio_save_live_project` | 保存前台本地 XS 并检查磁盘更新 | Save the foreground local XS and check for a disk update |
 | `studio_open_preview` | 打开 Studio 加工预览 | Open Studio’s processing preview |
 
+### 直连 M2（只读）· Direct M2 connection, status only
+
+| 工具 / Tool | 中文 | English |
+| --- | --- | --- |
+| `m2_pair` | 通过局域网与 M2 配对，需要在机器上按一次按钮 | Pair with an M2 over the local network. Needs one press of the button on the laser |
+| `m2_status` | 读取已配对 M2 的状态、舱盖、加工头、温度和报警 | Read a paired M2's mode, lid, fitted head, temperature, and alarms |
+
+这两个工具不经过 Studio，只发送固定列表中的读取请求，不能移动加工头、出光、启动任务或修改设置。首次配对时传入激光机的 IPv4 地址，或设置 `XTOOL_M2_HOST`。配对信息保存在 `~/.config/xtool-studio-mcp/m2.json`，仅当前用户可读。该协议并非官方公开，固件更新可能使其失效。
+
+These tools don't use Studio. They send only read requests from a fixed list, so they can't move the head, fire the laser, start a job, or change a setting. Pass the laser's IPv4 address the first time, or set `XTOOL_M2_HOST`. The pairing is saved in `~/.config/xtool-studio-mcp/m2.json`, readable only by you. The protocol is unofficial, and a firmware update may break it. It follows the [community notes](https://github.com/thecodingdad/ha-xtool/blob/main/docs/PROTOCOL.md).
+
 ### 本地文件 · Local project files
 
 | 工具 / Tool | 中文 | English |
