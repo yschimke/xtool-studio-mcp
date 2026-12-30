@@ -470,11 +470,33 @@ test("a mixed job engraves first and cuts last, with the beam off while speeding
   const placed = placeJob(job, 20, 20);
   const gcode = buildGcode(placed, calibration, 25);
   checkGcode(gcode, placed, calibration, 25);
-  const moves = gcode.split("\n").filter(line => /^G[01]X/.test(line));
-  // 100 mm/s takes 5 mm to reach, so the first row starts 5 mm early with the beam off.
-  assert.deepEqual(moves.slice(0, 5), ["G0X24.635Y19.431", "G0X24.635Y19.431", "G1X29.635Y19.431S0F6000", "G1X49.635Y19.431S500F6000", "G1X54.635Y19.431S0F6000"]);
-  assert.throws(() => checkGcode(gcode.replace("X29.635Y19.431S0F6000", "X29.635Y19.431S500F6000"), placed, calibration, 25), /burning outside/);
-  assert.ok(gcode.indexOf("S1000F480") > gcode.lastIndexOf("S500F6000"));
+  const check = (text: string) => () => checkGcode(text, placed, calibration, 25);
+  assert.throws(check(gcode.replace(/(Y19\.431\nG1X[\d.]+Y19\.431)\n/, "$1S500\n")), /burning outside/);
+  assert.throws(check(gcode.replace("M32 X2300Y2300", "M32 X1000Y1000")), /mixed up/);
+  assert.throws(check(gcode.replace("G1F6000S0", "G1F600S0")), /wrong speed/);
+  assert.throws(check(gcode.replace("G1F6000S0\n", "")), /without its power and speed/);
+  assert.ok(gcode.indexOf("S1000F480") > gcode.lastIndexOf("S500"));
+  assert.ok(gcode.indexOf("# JS002 VECTOR HEAD") > gcode.lastIndexOf("S500"));
+});
+
+test("engraves with the commands Studio used for a filled square", () => {
+  const row = (y: number, from: number, to: number): Point[] => [[from, y], [to, y]];
+  const job: Operation[] = [{
+    kind: "engrave", rows: true, spacing: 0.1, settings: { powerPercent: 20, speedMmS: 240, passes: 1 }, lines: [row(25, 85, 93), row(25.1, 93, 85)]
+  }];
+  const gcode = buildGcode(job, calibration, 26.141);
+  checkGcode(gcode, job, calibration, 26.141);
+  const lines = gcode.split("\n");
+  assert.ok(lines.includes('G198 P76 "M9043 H1 I1 J1 K194 L1 M1"') && lines.includes('# WorkingInfo={"proc_mode":[2]}'));
+  // Studio's rows also drift by up to 0.012 mm up or down, which is left out.
+  assert.deepEqual(lines.slice(lines.indexOf("# JS002 BITMAP HEAD")), [
+    "# JS002 BITMAP HEAD", "# motion_start", "M1001 S2P0B30", "M1002 S0P2A150", "M32 X2300Y2300",
+    '# blockConfig={"powerFactor":0.2,"density":"10.00","power":[0,200],"bitmapMode":"grayscale"}', "", "",
+    "G1F14400S0", "G0X64.711Y14.381", "G0Z20.441", "G1Y14.401S0", "G1Y14.381",
+    "G1X84.711Y14.381", "G1X92.711Y14.381S200", "G1X112.711Y14.381S0",
+    "G1Y14.501", "G1Y14.481", "G1X112.559", "G1X92.559Y14.481", "G1X84.559Y14.481S200", "G1X64.559Y14.481S0",
+    "# JS002 END", "G1 Z0 F1200 S0", "G1 X0 Y0 U0 F18000", ""
+  ]);
 });
 
 test("estimates the real 55 x 26 mm tag cut, which took 24 seconds", () => {

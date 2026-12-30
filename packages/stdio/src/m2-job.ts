@@ -1,8 +1,9 @@
 /**
  * Turns lines on the bed into a job for an xTool M2 with the 20W blue laser. Nothing here talks to the laser.
  *
- * Every command comes from a real 20W cut. Engraving reuses them: closely spaced lines, with the beam off (S0) while the
- * head gets up to speed. xTool Studio may engrave differently, and engraving this way hasn't been tried on a real M2.
+ * Every command for cutting and scoring comes from a real 20W cut. Every command for engraving comes from one job xTool
+ * Studio made (1.11.9, filled squares at 240 mm/s). What isn't understood in it is copied and marked so. Engraving sent
+ * this way hasn't been tried on a real M2, and neither job shows how Studio mixes engraving with cutting.
  * The 10W and 40W heads, the rotary tool and the riser use other settings and aren't supported.
  */
 import svgpath from "svgpath";
@@ -11,8 +12,8 @@ export type Point = [x: number, y: number];
 export type Box = { left: number; top: number; right: number; bottom: number };
 export type Settings = { powerPercent: number; speedMmS: number; passes: number };
 export type Kind = "engrave" | "score" | "cut";
-/** One step of a job. The beam is on along each of `lines`. `rows` marks engraving, whose lines are horizontal rows. */
-export type Operation = { kind: Kind; lines: Point[][]; rows?: boolean; settings: Settings };
+/** One step of a job. The beam is on along each of `lines`. `rows` marks engraving, whose lines are horizontal rows `spacing` mm apart. */
+export type Operation = { kind: Kind; lines: Point[][]; rows?: boolean; spacing?: number; settings: Settings };
 /** What the fitted head's own calibration file says about where its beam lands. */
 export type Calibration = { offsetX: number; offsetY: number; maxDistance: number };
 
@@ -31,8 +32,15 @@ const tolerance = 0.02;
 const maxPoints = 400_000;
 /** Longest total outline in one job. It bounds the work of finding retraced lines, and takes over half an hour even at 100 mm/s. */
 const maxOutlineMm = 200_000;
-/** mm/s², from the cut's `M32 X1000Y1000`, which is read here as its acceleration. */
+/** mm/s², from the `M32` line of the cut and of the engraving, which is read here as their acceleration. */
 const acceleration = 1000;
+const rowAcceleration = 2300;
+/** Beam-off distance Studio put before and after each engraved row at 240 mm/s. */
+const usualLead = 20;
+/** Studio burned each row this much further along in the direction the head was going. Why isn't known, or if it depends on speed. Copied. */
+const rowShift = 0.076;
+/** Studio moved this much too far down to each row, then back up to it. Why isn't known. Copied. */
+const rowOvershoot = 0.02;
 /** Speed of travel moves, from the cut's `G0 X0 Y0 U0 F7200`. */
 const travelMmS = 120;
 
@@ -236,45 +244,63 @@ export function readCalibration(file: Record<string, unknown>): Calibration {
 
 const round = (value: number) => String(Number(value.toFixed(3)));
 
-/** Every line that isn't a movement, exactly as the M2 was sent it for a 20W cut. The checker allows no others. */
+/** Every line that isn't a movement, exactly as the M2 was sent it for a real job. The checker allows no others. */
 const setup = [
   'G198 P85 "M9401 D2 V500"', "M9064 B3", 'G198 P70 "M9064 B3"', 'G198 P78 "M9064 B3"', "M9039 C2",
-  'G198 P69 "M9039 C2"', 'G198 P76 "M9039 V50"', 'G198 P76 "M9043 H11 I11 J11 K11 L11 M11"'
+  'G198 P69 "M9039 C2"', 'G198 P76 "M9039 V50"'
 ];
+/** The one setup line that differed between the cut and the engraving. What it sets isn't known. */
+const lineSetup = 'G198 P76 "M9043 H11 I11 J11 K11 L11 M11"';
+const rowSetup = 'G198 P76 "M9043 H1 I1 J1 K194 L1 M1"';
+const rowHeader = ["M1001 S2P0B30", "M1002 S0P2A150", "M32 X2300Y2300"];
 const beamHeader = ["M1001 S2P0A150", "M1002 S0P1A1000", "M32 X1000Y1000"];
 const start = ["G90", "G0 F3000"];
 const headStart = "G0 X0 Y0 U0 F7200";
 const end = ["G1 Z0 F1200 S0", "G1 X0 Y0 U0 F18000"];
 
 /** Rows of engraving, joined into sweeps so the head doesn't stop at every gap. */
-function sweeps(lines: Point[][], runUp: number): Point[][][] {
+function sweeps(lines: Point[][], lead: number): Point[][][] {
   const found: Point[][][] = [];
   for (const line of lines) {
     const sweep = found[found.length - 1];
     const last = sweep?.[sweep.length - 1]?.[1];
     const forward = Math.sign(line[1]![0] - line[0]![0]);
     if (last && last[1] === line[0]![1] && Math.sign(last[0] - sweep![0]![0]![0]) === forward &&
-        (line[0]![0] - last[0]) * forward >= 0 && Math.abs(line[0]![0] - last[0]) < 2 * runUp + 10) sweep!.push(line);
+        (line[0]![0] - last[0]) * forward >= 0 && Math.abs(line[0]![0] - last[0]) < 2 * lead + 10) sweep!.push(line);
     else found.push([line]);
   }
   return found;
 }
 
-/** Distance the head needs to reach `speedMmS`. */
-export const runUpMm = (speedMmS: number) => speedMmS ** 2 / (2 * acceleration);
+/** Distance the head needs to reach `speedMmS` when engraving. */
+export const runUpMm = (speedMmS: number) => speedMmS ** 2 / (2 * rowAcceleration);
+const leadMm = (speedMmS: number) => Math.max(usualLead, runUpMm(speedMmS));
+
+type Move = { travel: boolean; x?: number; y?: number; power?: number; feed?: number };
+function readMove(line: string): Move | undefined {
+  const first = line.match(/^G1F([\d.]+)S(\d+)$/);
+  if (first) return { travel: false, feed: Number(first[1]), power: Number(first[2]) };
+  const move = line.match(/^G([01])(?:X([\d.]+))?(?:Y([\d.]+))?(?:S(\d+))?(?:F([\d.]+))?$/);
+  if (!move || (move[2] === undefined && move[3] === undefined)) return undefined;
+  const [x, y, power, feed] = move.slice(2).map(value => value === undefined ? undefined : Number(value));
+  return { travel: move[1] === "0", x, y, power, feed };
+}
 
 export function buildGcode(job: Operation[], calibration: Calibration, distance: number): string {
   if (!(distance > focusGap && distance <= calibration.maxDistance + 0.5)) {
     throw new Error(`The laser measured ${distance} mm to the surface, which is outside its working range.`);
   }
   const box = boxOf(allLines(job));
+  const [hasRows, hasLines] = [job.some(({ rows }) => rows), job.some(({ rows }) => !rows)];
+  // How Studio describes a job with both isn't known. The cut's setup is used then, as cuts are what it matters most for.
+  const modes = [...(hasRows ? [2] : []), ...(hasLines ? [1] : [])];
   const out = [
-    ...start, "", "# JS002 HEAD", headStart, '# WorkingInfo={"head":4}', '# WorkingInfo={"proc_mode":[1]}',
+    ...start, "", "# JS002 HEAD", headStart, '# WorkingInfo={"head":4}', `# WorkingInfo={"proc_mode":[${modes}]}`,
     `# WorkingInfo={"thickness":${(calibration.maxDistance - distance).toFixed(1)}}`,
     `# WorkingInfo={"process_bbox":[${[box.left, box.top, box.right, box.bottom].map(round).join(",")}]}`,
     `# WorkingInfo={"max_power":${round(Math.max(...job.map(({ settings }) => settings.powerPercent)))}}`,
     `# WorkingInfo={"min_speed":${round(Math.min(...job.map(({ settings }) => settings.speedMmS)))}}`,
-    ...setup, "", "# JS002 VECTOR HEAD", "# motion_start", ...beamHeader
+    ...setup, hasLines ? lineSetup : rowSetup
   ];
   let focused = false;
   const travelTo = (to: string) => {
@@ -282,30 +308,50 @@ export function buildGcode(job: Operation[], calibration: Calibration, distance:
     if (!focused) out.push(`G0Z${round(distance - focusGap)}`, `G0${to}`);
     focused = true;
   };
-  for (const { lines, rows, settings } of job) {
+  let inLines = false;
+  for (const { lines, rows, spacing = 0.1, settings } of job) {
     const power = Math.round(settings.powerPercent * 10);
     const feed = `F${round(settings.speedMmS * 60)}`;
     const at = (point: Point) => headPosition(point, calibration);
     const text = ([x, y]: Point) => `X${round(x)}Y${round(y)}`;
+    if (rows) {
+      out.push(
+        "", "# JS002 BITMAP HEAD", "# motion_start", ...rowHeader,
+        `# blockConfig={"powerFactor":${power / 1000},"density":"${(1 / spacing).toFixed(2)}","power":[0,${power}],"bitmapMode":"grayscale"}`,
+        "", "", `G1${feed}S0`
+      );
+      inLines = focused = false;
+      const all = sweeps(lines, leadMm(settings.speedMmS)).map(sweep => {
+        const forward = Math.sign(sweep[0]![1]![0] - sweep[0]![0]![0]);
+        const burns = sweep.map(line => line.map(point => at(point)[0] + rowShift * forward));
+        const lead = (x: number, by: number) => Math.min(travel.x, Math.max(0, x + by * forward * leadMm(settings.speedMmS)));
+        return { y: at(sweep[0]![0]!)[1], burns, from: lead(burns[0]![0]!, -1), to: lead(burns[burns.length - 1]![1]!, 1) };
+      });
+      out.push(`G0X${all[0]!.from.toFixed(3)}Y${all[0]!.y.toFixed(3)}`, `G0Z${round(distance - focusGap)}`);
+      let beam = "S0";
+      let x = all[0]!.from;
+      for (let pass = 0; pass < settings.passes; pass++) for (const { y, burns, from, to } of all) {
+        out.push(`G1Y${Math.min(travel.y, y + rowOvershoot).toFixed(3)}${beam}`, `G1Y${y.toFixed(3)}`);
+        if (from !== x) out.push(`G1X${from.toFixed(3)}`);
+        beam = "";
+        x = to;
+        burns.forEach(([a, b], i) => out.push(
+          `G1X${a!.toFixed(3)}Y${y.toFixed(3)}${i ? "S0" : ""}`, `G1X${b!.toFixed(3)}Y${y.toFixed(3)}S${power}`
+        ));
+        out.push(`G1X${to.toFixed(3)}Y${y.toFixed(3)}S0`);
+      }
+      continue;
+    }
+    if (!inLines) {
+      out.push("", "# JS002 VECTOR HEAD", "# motion_start", ...beamHeader);
+      focused = false;
+    }
+    inLines = true;
     out.push("", `# blockConfig={"powerFactor": ${power / 1000}, "isVector": true} `);
-    for (let pass = 0; pass < settings.passes; pass++) {
-      if (!rows) {
-        for (const line of lines) {
-          const [first, ...rest] = line.map(point => text(at(point)));
-          travelTo(first!);
-          rest.forEach((to, i) => out.push(`G1${to}${i ? "" : `S${power}${feed}`}`));
-        }
-        continue;
-      }
-      const runUp = runUpMm(settings.speedMmS);
-      for (const sweep of sweeps(lines, runUp)) {
-        const [from, to] = [at(sweep[0]![0]!), at(sweep[sweep.length - 1]![1]!)];
-        const forward = Math.sign(to[0] - from[0]);
-        const extend = ([x, y]: Point, by: number): Point => [Math.min(travel.x, Math.max(0, x + by * forward)), y];
-        travelTo(text(extend(from, -runUp)));
-        for (const [a, b] of sweep) out.push(`G1${text(at(a!))}S0${feed}`, `G1${text(at(b!))}S${power}${feed}`);
-        out.push(`G1${text(extend(to, runUp))}S0${feed}`);
-      }
+    for (let pass = 0; pass < settings.passes; pass++) for (const line of lines) {
+      const [first, ...rest] = line.map(point => text(at(point)));
+      travelTo(first!);
+      rest.forEach((to, i) => out.push(`G1${to}${i ? "" : `S${power}${feed}`}`));
     }
   }
   out.push("# JS002 END", ...end, "");
@@ -315,7 +361,7 @@ export function buildGcode(job: Operation[], calibration: Calibration, distance:
 /** Re-read a finished job as the laser would, and refuse it if the beam could go anywhere or do anything not asked for. */
 export function checkGcode(gcode: string, job: Operation[], calibration: Calibration, distance: number): void {
   const slack = 0.002;
-  const steps = job.map(({ lines, settings }) => {
+  const steps = job.map(({ lines, rows, settings }) => {
     const box = boxOf(lines);
     const [left, top] = headPosition([box.left, box.top], calibration);
     const [right, bottom] = headPosition([box.right, box.bottom], calibration);
@@ -323,47 +369,59 @@ export function checkGcode(gcode: string, job: Operation[], calibration: Calibra
       throw new Error("The design reaches past where the beam can go. Move it further onto the bed.");
     }
     return {
-      left, top, right, bottom, power: Math.round(settings.powerPercent * 10), feed: settings.speedMmS * 60,
+      left: left - (rows ? rowShift : 0), top, right: right + (rows ? rowShift : 0), bottom,
+      header: (rows ? rowHeader : beamHeader).join(), power: Math.round(settings.powerPercent * 10), feed: settings.speedMmS * 60,
       expected: length(lines) * settings.passes, burned: 0
     };
   });
   const refuse = (line: string, why: string) => { throw new Error(`The job failed its safety check: ${why} (${line}). Nothing was sent.`); };
-  const fixed = new Set([...start, headStart, ...setup, ...beamHeader, ...end]);
+  const fixed = new Set([...start, headStart, ...setup, lineSetup, rowSetup, ...beamHeader, ...rowHeader, ...end]);
   let step = -1;
+  let header: string[] = [];
+  let feed: number | undefined;
   let burning: number | undefined;
   let at: Point | undefined;
   let focus: number | undefined;
   for (const line of gcode.split("\n")) {
     if (!line || line.startsWith("#")) {
       if (/[GM]\d+\s*[XYZSF]/.test(line)) refuse(line, "a command inside a comment");
-      if (line.startsWith("# blockConfig")) { step++; burning = undefined; }
+      if (line.startsWith("# blockConfig")) { step++; burning = feed = undefined; }
       continue;
     }
-    if (fixed.has(line)) { burning = at = undefined; continue; }
+    if (fixed.has(line)) {
+      burning = feed = at = undefined;
+      if (line.startsWith("M1001")) header = [];
+      if (beamHeader.includes(line) || rowHeader.includes(line)) header.push(line);
+      continue;
+    }
     const height = line.match(/^G0Z([\d.]+)$/);
     if (height) {
       focus = Number(height[1]);
       if (Math.abs(focus - (distance - focusGap)) > slack) refuse(line, "wrong focus height");
       continue;
     }
-    const move = line.match(/^G([01])X([\d.]+)Y([\d.]+)(?:S(\d+)F([\d.]+))?$/);
+    const move = readMove(line);
     const now = steps[step];
     if (!move || !now) return refuse(line, "an unexpected command");
-    const to: Point = [Number(move[2]), Number(move[3])];
+    if (header.join() !== now.header) refuse(line, "engraving and cutting commands are mixed up");
+    if (move.travel) {
+      if (move.power !== undefined || move.feed !== undefined) refuse(line, "power on a travel move");
+      if (move.x === undefined || move.y === undefined) return refuse(line, "an unexpected command");
+    }
+    if (move.power !== undefined) burning = move.power;
+    if (move.feed !== undefined) feed = move.feed;
+    if (burning && burning !== now.power) refuse(line, "wrong power");
+    if (feed !== undefined && Math.abs(feed - now.feed) > 0.01) refuse(line, "wrong speed");
+    if (move.x === undefined && move.y === undefined) continue;
+    if (!move.travel && (focus === undefined || !at)) return refuse(line, "a beam move before focusing");
+    const to: Point = [move.x ?? at![0], move.y ?? at![1]];
     if (!(to[0] >= 0 && to[0] <= travel.x && to[1] >= 0 && to[1] <= travel.y)) refuse(line, "a move off the bed");
-    if (move[1] === "0") {
-      if (move[4]) refuse(line, "power on a travel move");
+    if (move.travel) {
       burning = undefined;
       at = to;
       continue;
     }
-    if (focus === undefined || !at) return refuse(line, "a beam move before focusing");
-    if (move[4]) {
-      burning = Number(move[4]);
-      if (burning && burning !== now.power) refuse(line, "wrong power");
-      if (Math.abs(Number(move[5]) - now.feed) > 0.01) refuse(line, "wrong speed");
-    }
-    if (burning === undefined) return refuse(line, "a beam move without its power and speed");
+    if (burning === undefined || feed === undefined || !at) return refuse(line, "a beam move without its power and speed");
     if (burning) {
       for (const [x, y] of [at, to]) {
         if (!(x >= now.left - slack && x <= now.right + slack && y >= now.top - slack && y <= now.bottom + slack)) refuse(line, "burning outside the design");
@@ -383,23 +441,30 @@ export function checkGcode(gcode: string, job: Operation[], calibration: Calibra
 }
 
 /** Seconds a move takes from standstill to standstill. */
-const moveSeconds = (mm: number, speed: number) =>
-  mm < speed ** 2 / acceleration ? 2 * Math.sqrt(mm / acceleration) : mm / speed + speed / acceleration;
+const moveSeconds = (mm: number, speed: number, rate: number) =>
+  mm < speed ** 2 / rate ? 2 * Math.sqrt(mm / rate) : mm / speed + speed / rate;
 
 /** Roughly how long a job takes. Curves are treated as one move, as the head doesn't stop within them. */
 export function estimateSeconds(gcode: string): number {
   let at: Point = [0, 0];
+  let feed = travelMmS;
   let speed = travelMmS;
   let run = 0;
+  let heading = 0;
+  let engraving = false;
   let seconds = 5; // focusing, and returning at the end
-  const stop = () => { seconds += moveSeconds(run, speed); run = 0; };
+  const stop = () => { seconds += moveSeconds(run, speed, engraving ? rowAcceleration : acceleration); run = 0; };
   for (const line of gcode.split("\n")) {
-    const move = line.match(/^G([01])X([\d.]+)Y([\d.]+)(?:S\d+F([\d.]+))?$/);
+    if (line.startsWith("M32 ")) { stop(); engraving = line === rowHeader[2]; }
+    const move = readMove(line);
     if (!move) continue;
-    const to: Point = [Number(move[2]), Number(move[3])];
-    const next = move[1] === "0" ? travelMmS : move[4] ? Number(move[4]) / 60 : speed;
-    if (next !== speed || move[1] === "0") stop();
-    speed = next;
+    if (move.feed !== undefined) feed = move.feed / 60;
+    const to: Point = [move.x ?? at[0], move.y ?? at[1]];
+    const next = move.travel ? travelMmS : feed;
+    // Rows are joined without travel moves, so the head stops where it turns around.
+    const way = Math.sign(to[0] - at[0]);
+    if (next !== speed || move.travel || (engraving && way !== heading)) stop();
+    [speed, heading] = [next, way];
     run += Math.hypot(to[0] - at[0], to[1] - at[1]);
     at = to;
   }

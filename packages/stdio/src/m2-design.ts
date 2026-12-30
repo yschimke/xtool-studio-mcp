@@ -306,7 +306,7 @@ async function readLimited(path: string, extensions: RegExp, maxMb: number): Pro
   return readFile(path);
 }
 
-async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promise<Pick<Operation, "lines" | "rows">> {
+async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promise<Pick<Operation, "lines" | "rows" | "spacing">> {
   const spacing = layer.lineSpacingMm ?? 0.1;
   const at = (lines: Point[][]) => shift(lines, layer.xMm ?? 0, layer.yMm ?? 0);
   if ([layer.svgPath, layer.imagePath, layer.text].filter(Boolean).length !== 1) throw new Error("Give each step exactly one of svgPath, imagePath or text.");
@@ -319,7 +319,7 @@ async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promis
       throw new Error("The photo is damaged or has more than 50 million pixels. Make it smaller first.");
     }
     const image = /\.png$/i.test(layer.imagePath) ? PNG.sync.read(file) : jpeg.decode(file, { useTArray: true, maxMemoryUsageInMB: 512 });
-    return { lines: at(photoRows(image, layer.widthMm, spacing, layer.invert)), rows: true };
+    return { lines: at(photoRows(image, layer.widthMm, spacing, layer.invert)), rows: true, spacing };
   }
   let shapes: Shape[];
   if (layer.text) {
@@ -355,7 +355,7 @@ async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promis
   ]);
   const lines = fillRows(areas, spacing);
   if (!lines.length) throw new Error("A step has nothing to engrave. Only filled shapes and strokes can be engraved.");
-  return { lines, rows: true };
+  return { lines, rows: true, spacing };
 }
 
 const kinds: Kind[] = ["engrave", "score", "cut"];
@@ -392,7 +392,7 @@ export function testGrid({ kind, powers, speeds, passes, cellMm, gapMm, lineSpac
   }));
   const job: Operation[] = cells.map(({ powerPercent, speedMmS, square }) => ({
     kind, settings: { powerPercent, speedMmS, passes },
-    ...(kind === "engrave" ? { lines: fillRows([{ lines: [square], evenOdd: false }], lineSpacingMm), rows: true } : { lines: [square] })
+    ...(kind === "engrave" ? { lines: fillRows([{ lines: [square], evenOdd: false }], lineSpacingMm), rows: true, spacing: lineSpacingMm } : { lines: [square] })
   }));
   if (label) {
     const lines = [
