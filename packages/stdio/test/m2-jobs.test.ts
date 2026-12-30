@@ -140,10 +140,10 @@ async function fakeM2(faults: Faults = {}) {
       case "/v1/platform/camera/live":
         clearInterval(filming);
         if (params.action === "start") {
-          let frame = 0;
           filming = setInterval(() => {
-            if (frame === 3) laser.state = "WorkPlay";
             if (frame === 40) laser.state = "Idle";
+            // The real M2 closes the stream after about a minute.
+            if (frame === 20) { frame++; clearInterval(filming); return video.close(); }
             video.send(encodePayload(34, Buffer.concat([Buffer.from([0]), frame++ % 10 ? delta : keyframe])));
           }, 40);
         }
@@ -171,6 +171,7 @@ async function fakeM2(faults: Faults = {}) {
   };
   let received = 0;
   let served = calibrationFile;
+  let frame = 0;
   sockets.on("connection", (socket, request) => {
     if (request.url!.includes("function=file_stream")) files = socket;
     else if (request.url!.includes("function=media_stream")) video = socket;
@@ -633,6 +634,7 @@ test("films a job from the button press until it ends", async () => {
   const m2 = await fakeM2({ state: "WorkReady" });
   try {
     const videoPath = join(dir, "job.mp4");
+    setTimeout(() => { m2.laser.state = "WorkPlay"; }, 700);
     const film = await filmM2Job({ videoPath, maxSeconds: 20 }, m2.options);
     assert.equal(film.jobStarted, true);
     assert.equal(film.stateAtEnd, "Idle");
@@ -642,6 +644,8 @@ test("films a job from the button press until it ends", async () => {
     const offset = file.readUInt32BE(file.indexOf("stco") + 12);
     assert.equal(file.toString("latin1", offset - 4, offset), "mdat");
     await assert.rejects(filmM2Job({ videoPath: join(dir, "none.mp4"), maxSeconds: 5 }, m2.options), /No job is loaded/);
+    m2.laser.state = "WorkReady";
+    await assert.rejects(filmM2Job({ videoPath: join(dir, "none.mp4"), maxSeconds: 1 }, m2.options), /wasn't started in time/);
     assert.throws(() => toMp4([{ atMs: 0, data: delta }]), /no usable video/);
   } finally {
     await m2.stop();
