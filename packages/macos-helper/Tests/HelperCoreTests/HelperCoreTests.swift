@@ -9,6 +9,7 @@ private final class FakeStudio: StudioScreen {
     var isComplete = true
     var url = "atomm://renderer/editor/?path=/Users/me/My tag.xs&type=localClient&fileFormat=xs"
     var controlsReadable = true
+    var tabWorks = true
     var panelOpen = true
     var homeInFront = false
     var saveLabel: String?
@@ -85,7 +86,7 @@ private final class FakeStudio: StudioScreen {
     func setValue(_ value: String, on handle: Int) -> Bool { values[handle] = value; actions.append("set \(value)"); return true }
     func currentValue(of handle: Int) -> String? { values[handle] ?? nodes[handle].value }
     func isFocused(_ handle: Int) -> Bool { nodes[handle].focused }
-    func send(_ key: FixedKey) { keys.append(key); if key == .tab { controlsReadable = true } }
+    func send(_ key: FixedKey) { keys.append(key); if key == .tab, tabWorks { controlsReadable = true } }
 }
 
 final class CommandTests: XCTestCase {
@@ -173,11 +174,20 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(studio.actions, [])
     }
 
+    func testRecognisesAnOpenPreview() throws {
+        studio.extra = [UINode(handle: 0, depth: 2, role: "AXGroup", identifier: "preview-container")]
+        XCTAssertEqual(try run(.openPreview(path: path)), "already_open")
+        XCTAssertEqual(studio.actions, [])
+    }
+
     func testMovesFocusIntoAnEditorItCannotReadYet() throws {
         studio.controlsReadable = false
         XCTAssertEqual(try run(.openPreview(path: path)), "invoked")
         XCTAssertEqual(try run(.openPreview(path: path)), "invoked")
         XCTAssertEqual(studio.keys, [.tab])
+        studio.controlsReadable = false
+        studio.tabWorks = false
+        XCTAssertThrowsError(try run(.openPreview(path: path))) { XCTAssertEqual(($0 as? HelperError)?.code, "controls_unavailable") }
     }
 
     func testOpensTheLayersPanelWhenItIsClosed() throws {

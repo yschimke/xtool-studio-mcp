@@ -38,16 +38,18 @@ notarizing, which `build.sh` does not do.
 | Command | Effect in Studio |
 | --- | --- |
 | `status` | Reports whether Studio is running, its version and window titles |
-| `snapshot` | Reads open projects: path, device, layers, selected objects and settings |
+| `snapshot` | Reads open projects: path, device, layers, selected object and settings |
 | `preview` | Presses **Preview** |
-| `save` | Presses **Save locally**, or sends Command-S to Studio when the editor has focus. `.xs` only |
+| `save` | Presses the save button. `.xs` only |
 | `selectLayer`, `selectObject` | Selects one item by its exact name |
 | `renameLayer`, `moveObject` | Uses Studio's own menu for that layer or object |
 | `parameter` | Sets power, speed or passes for the current selection |
 
 There is no command to start, frame or pause a job, press a named button, type text, or choose another app. The two keys
-it can send (Command-S and Return) go to Studio's process, not to the app in front. Edits need the project to be in front
-in Studio, and stop if zero or several controls match.
+it can send go to Studio's process, not to the app in front: Tab, which moves the focus into an editor whose controls
+Studio has not made readable yet, and Return, which confirms a new layer name. Commands work only on the tab Studio is
+showing, open its Layers panel when they need it, and stop if zero or several controls match. Studio itself can be behind
+other windows.
 
 Before each command the helper checks that the running Studio is signed by Makeblock.
 
@@ -79,7 +81,9 @@ an installed helper again when a Studio tool is used. To remove it, delete the a
 
 ## When Studio changes
 
-The helper finds controls by their labels in English and Chinese. **Save Studio's Control List…** in the menu writes what
+The helper was written against Studio 1.11.9. It finds controls by their labels in English and Chinese, and the few that
+show only an icon by their identifier. Studio does not say which layer is selected, so `selectLayer` cannot confirm its
+result. **Save Studio's Control List…** in the menu writes what
 it can see to a file for a bug report. It includes project names and paths, so read it before sharing. Only you can choose
 it: there is no command for it.
 

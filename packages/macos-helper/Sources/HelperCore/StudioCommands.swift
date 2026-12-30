@@ -116,6 +116,9 @@ public struct StudioCommands {
         guard matches[0].isComplete else {
             throw HelperError("incomplete", "Some of Studio's controls could not be read, so the helper made no further changes. Check the project before retrying.")
         }
+        guard Self.hasEditor(matches[0].children) else {
+            throw HelperError("controls_unavailable", "Studio has not made this project's controls readable yet. Bring Studio to the front, click inside the project, then try again.")
+        }
         return try body(matches[0])
     }
 
@@ -145,10 +148,13 @@ public struct StudioCommands {
     /// Reads the open editors. Studio leaves a newly opened editor's controls out of what macOS can read until the
     /// keyboard focus enters the page, so when the active editor is still empty this presses Tab once, which only moves the focus.
     func documents() throws -> [Document] {
-        let documents = try readDocuments()
-        guard documents.contains(where: { $0.active && !Self.hasEditor($0.children) }) else { return documents }
+        func isEmpty(_ documents: [Document]) -> Bool { documents.contains { $0.active && !Self.hasEditor($0.children) } }
+        var documents = try readDocuments()
+        guard isEmpty(documents) else { return documents }
         try screen.send(.tab)
-        return try readDocuments()
+        // Studio takes a moment to add the controls.
+        for _ in 0..<4 where isEmpty(documents) { documents = try readDocuments() }
+        return documents
     }
 
     private func readDocuments() throws -> [Document] {
@@ -198,7 +204,8 @@ public struct StudioCommands {
     }
 
     static func previewOpen(_ document: Document) -> Bool {
-        !buttons(document.children, ["3D Preview Guide", "3D预览使用指引"]).isEmpty
+        document.children.contains { $0.identifier == "preview-container" }
+            || !buttons(document.children, ["3D Preview Guide", "3D预览使用指引"]).isEmpty
     }
 
     /// Studio's number fields have no name of their own. Each follows its label, with at most a unit and a slider between.

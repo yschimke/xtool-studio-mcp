@@ -192,6 +192,8 @@ export function registerStudioTools(server: McpServer): void {
         }
         const name = liveShapeName(shapeName, shapeId);
         const expected = projectPathKey(projectPath);
+        // Selecting the shape makes the macOS helper open the Layers panel, which has to be open to read the layers.
+        if (process.platform === "darwin") await desktopAction("selectObject", { path: expected, name }, () => selectObjectScript(expected, name));
         const editors = await editorSnapshot();
         const editor = editors.find(item => item.active && item.projectPath && projectPathKey(item.projectPath) === expected);
         const layers = editor?.canvas.layers?.filter(layer => layer.name === layerName);
