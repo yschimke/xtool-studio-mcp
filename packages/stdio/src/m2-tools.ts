@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { pairM2, readM2Status, type M2Options } from "./m2-direct.js";
-import { cancelM2Job, loadM2Job, planM2Job } from "./m2-send.js";
+import { cancelM2Job, filmM2Job, loadM2Job, photoM2, planM2Job } from "./m2-send.js";
 
 const host = z.string().optional()
   .describe("The laser's IPv4 address on the local network. Omit to use XTOOL_M2_HOST or the last laser paired.");
@@ -64,6 +64,28 @@ export function registerM2JobTools(server: McpServer, options: M2Options = {}): 
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
   }, args => run(() => loadM2Job(args, options)));
+
+  server.registerTool("m2_photo", {
+    description: "Take a photo of a paired xTool M2's bed with its overhead camera and save it. With a planId, also save the photo with the job's lines drawn where they will land; show that to the user before loading the job. The lights come on briefly. Nothing moves.",
+    inputSchema: {
+      host,
+      photoPath: z.string().describe("Absolute path for the new .jpg."),
+      planId: z.string().uuid().optional(),
+      overlayPath: z.string().optional().describe("Absolute path for the new .svg with the job drawn on the photo. Needs planId."),
+      heightMm: z.number().min(0).max(30).default(0).describe("Height of the material's top surface above the base plate, to place the lines correctly.")
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }
+  }, args => run(() => photoM2(args, options)));
+
+  server.registerTool("m2_film_job", {
+    description: "Film the job loaded on a paired xTool M2 with its overhead camera and save an MP4. Call it after m2_load_job and before the user presses the button. It films until the job ends or the time is up, and doesn't start or stop the job.",
+    inputSchema: {
+      host,
+      videoPath: z.string().describe("Absolute path for the new .mp4."),
+      maxSeconds: z.number().int().min(5).max(1800).default(300)
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }
+  }, args => run(() => filmM2Job(args, options)));
 
   server.registerTool("m2_cancel_job", {
     description: "Stop and unload whatever job a paired xTool M2 has waiting or running, including one sent by xTool Studio. In an emergency, tell the user to open the lid instead of waiting for this.",

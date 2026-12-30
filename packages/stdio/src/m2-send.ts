@@ -12,10 +12,12 @@ import type WebSocket from "ws";
 import {
   encodePayload, M2Connection, openSocket, record, splitFrames, withPairedLaser, type M2Options, type PairedLaser
 } from "./m2-direct.js";
+import { overlaySvg, readCamera, type Camera } from "./m2-camera.js";
 import {
   bed, buildGcode, checkGcode, describeJob, headPosition, placeSvg, previewSvg, readCalibration,
   type Calibration, type Point, type Settings
 } from "./m2-job.js";
+import { toMp4, type VideoChunk } from "./mp4.js";
 
 const actions = {
   move: ["POST", "/v1/project/control/absolute-move"],
@@ -26,10 +28,12 @@ const actions = {
   requestFile: ["PUT", "/v1/filetransfer/download"],
   finishFile: ["PUT", "/v1/filetransfer/finish"],
   loadJob: ["PUT", "/v1/project/process/parameter"],
-  control: ["POST", "/v1/project/device/control"]
+  control: ["POST", "/v1/project/device/control"],
+  photo: ["POST", "/v1/platform/camera/snap"],
+  video: ["POST", "/v1/platform/camera/live"]
 } as const;
 
-const checks = { pallet: "/v1/project/peripheral/pallet" } as const;
+const checks = { pallet: "/v1/project/peripheral/pallet", lens: "/v1/platform/camera/calibration/params" } as const;
 
 const moveDone = "/v1/project/device/move/finish";
 const homeDone = "/v1/project/device/go-home/result";
@@ -37,9 +41,11 @@ const measureDone = "/v1/project/device/measure";
 const fileDone = "/v1/filetransfer/finish";
 
 const fileFrame = 33;
+const videoFrame = 34;
 const jsonFrame = 4;
 const packetBytes = 65536;
 const windowBytes = 5 * 1024 * 1024;
+const maxVideoBytes = 500 * 1024 * 1024;
 const md5 = (data: Buffer) => createHash("md5").update(data).digest("hex");
 
 class JobConnection extends M2Connection {
@@ -265,6 +271,46 @@ class JobConnection extends M2Connection {
     await this.act("control", {}, { action: "CANCEL" });
   }
 
+  /** A photo of the whole bed, and where bed positions fall in it. */
+  async photo(): Promise<{ photo: Buffer; camera: Camera }> {
+    const head = await this.read("head");
+    const lens = await this.request("GET", checks.lens, {}, { name: "far" }, 5000);
+    if (head.code !== 0 || lens.code !== 0) throw new Error("The laser did not give its camera's calibration.");
+    const position = await this.download(3, `${String(head.data.sn)}/global_calib.json`);
+    const camera = readCamera(record(JSON.parse(String(lens.data.value))), record(JSON.parse(position.toString("utf8"))));
+    const { filename } = await this.act("photo", {}, { name: "far", lightType: "both", timeOut: 10000 });
+    return { photo: await this.download(5, String(filename)), camera };
+  }
+
+  /** Collect live video until `finished` returns true. */
+  async film(finished: () => Promise<boolean>): Promise<VideoChunk[]> {
+    const { host, port, id, fingerprint } = this.paired;
+    const { socket } = await openSocket(host, port, id, "media_stream", fingerprint);
+    const chunks: VideoChunk[] = [];
+    let buffer: Buffer = Buffer.alloc(0);
+    let bytes = 0;
+    let closed = false;
+    socket.on("close", () => { closed = true; });
+    socket.on("message", data => {
+      const { frames, rest } = splitFrames(Buffer.concat([buffer, data as Buffer]));
+      buffer = Buffer.from(rest);
+      for (const { type, payload } of frames) {
+        // The first byte is the camera's number.
+        if (type !== videoFrame || payload.length < 2 || bytes > maxVideoBytes) continue;
+        bytes += payload.length;
+        chunks.push({ atMs: performance.now(), data: Buffer.from(payload.subarray(1)) });
+      }
+    });
+    try {
+      await this.act("video", {}, { name: "far", action: "start" });
+      while (!closed && bytes <= maxVideoBytes && !(await finished())) await delay(500);
+      if (!closed) await this.act("video", {}, { name: "far", action: "stop" });
+    } finally {
+      socket.terminate();
+    }
+    return chunks;
+  }
+
   override close() {
     this.files?.terminate();
     super.close();
@@ -355,5 +401,52 @@ export async function cancelM2Job({ host }: { host?: string }, options: M2Option
     }
     if (state !== "Idle") throw new Error(`The laser accepted the cancel but still reports ${state}. Open its lid.`);
     return { host: target, cancelled: true, stateBefore: before, state };
+  });
+}
+
+function newFile(path: string, extension: string) {
+  if (!isAbsolute(path) || !path.toLowerCase().endsWith(extension)) throw new Error(`The output must be an absolute path to a new ${extension} file.`);
+}
+
+/** Save a photo of the bed. With a plan, also save it with the job's lines drawn where they will land. */
+export async function photoM2(
+  { host, photoPath, planId, overlayPath, heightMm = 0 }: { host?: string; photoPath: string; planId?: string; overlayPath?: string; heightMm?: number },
+  options: M2Options = {}
+) {
+  newFile(photoPath, ".jpg");
+  if (Boolean(planId) !== Boolean(overlayPath)) throw new Error("Give planId and overlayPath together.");
+  const plan = planId ? plans.get(planId) : undefined;
+  if (planId && !plan) throw new Error("That plan has expired or doesn't exist. Run m2_plan_job again.");
+  if (overlayPath) newFile(overlayPath, ".svg");
+  return withPairedLaser(host, options, connect, async (laser, target) => {
+    const state = await laser.state();
+    const { photo, camera } = await laser.photo();
+    await writeFile(photoPath, photo, { flag: "wx" });
+    if (plan && overlayPath) await writeFile(overlayPath, overlaySvg(photo, camera, plan.lines, heightMm), { flag: "wx" });
+    return {
+      host: target, photoPath, ...(overlayPath ? { overlayPath } : {}), state,
+      ...(state === "Sleep" ? { note: "The laser is asleep, so its lights are off and the photo is probably black." } : {})
+    };
+  });
+}
+
+/** Wait for the loaded job to start, then film it until it ends. */
+export async function filmM2Job(
+  { host, videoPath, maxSeconds }: { host?: string; videoPath: string; maxSeconds: number }, options: M2Options = {}
+) {
+  newFile(videoPath, ".mp4");
+  return withPairedLaser(host, options, connect, async (laser, target) => {
+    const deadline = Date.now() + maxSeconds * 1000;
+    let started = false;
+    let state = await laser.state();
+    if (state !== "WorkReady" && state !== "WorkPlay") throw new Error(`No job is loaded or running (${state}).`);
+    const chunks = await laser.film(async () => {
+      state = await laser.state();
+      started ||= state === "WorkPlay";
+      return Date.now() > deadline || (state !== "WorkReady" && state !== "WorkPlay" && !/pause/i.test(state));
+    });
+    const { file, ...video } = toMp4(chunks);
+    await writeFile(videoPath, file, { flag: "wx" });
+    return { host: target, videoPath, ...video, jobStarted: started, stateAtEnd: state };
   });
 }

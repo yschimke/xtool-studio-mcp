@@ -10,7 +10,9 @@ import { after, before, test } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
 import { encodeFrame, encodePayload, pairM2, splitFrames } from "../src/m2-direct.js";
 import { boxOf, buildGcode, checkGcode, placeSvg, type Point } from "../src/m2-job.js";
-import { cancelM2Job, loadM2Job, planM2Job } from "../src/m2-send.js";
+import { readCamera, toPhoto } from "../src/m2-camera.js";
+import { cancelM2Job, filmM2Job, loadM2Job, photoM2, planM2Job } from "../src/m2-send.js";
+import { toMp4 } from "../src/mp4.js";
 
 const calibration = { offsetX: 0.365405, offsetY: 0.819409, maxDistance: 31.1965 };
 const settings = { operation: "cut" as const, powerPercent: 100, speedMmS: 8, passes: 1 };
@@ -69,6 +71,14 @@ before(async () => {
 });
 after(() => rm(dir, { recursive: true, force: true }));
 
+// A camera looking straight down from 150 mm above the middle of the bed, with a little lens distortion.
+const lens = { image_width: 2592, image_height: 1944, fx: 900, fy: 900, cx: 1296, cy: 972, k1: 0.1, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0, p1: 0, p2: 0 };
+const position = { once_calib: { camera_rvec: [[0], [0], [0]], camera_tvec: [[-216], [-169.5], [150]], z: 0 } };
+const picture = Buffer.from("not really a jpeg");
+// The headers come from the M2's own 1600 x 1200 stream. The pictures are placeholders.
+const keyframe = Buffer.from("00000001674d001f89894032012e2000000001" + "68ee3c80" + "000000016588800400", "hex");
+const delta = Buffer.from("00000001419a002004", "hex");
+
 type Request = { method: string; url: string; data: Record<string, any>; params: Record<string, any>; transactionId: number };
 type Faults = { state?: string; lidOpen?: boolean; head?: string; distance?: number; damage?: boolean; refuseJob?: boolean; refuseCancel?: boolean; openLidAfterMeasuring?: boolean };
 
@@ -81,6 +91,8 @@ async function fakeM2(faults: Faults = {}) {
   const sockets = new WebSocketServer({ server });
   let main: WebSocket;
   let files: WebSocket;
+  let video: WebSocket;
+  let filming: NodeJS.Timeout | undefined;
   let upload: Request["data"] | undefined;
   const notice = (name: string, info: unknown) => setTimeout(() => main.send(encodeFrame({ type: "request", method: "REPORT", url: name, data: { info, level: "NOTICE", name } })), 5);
   const ask = (at: number, size: number) => {
@@ -107,7 +119,22 @@ async function fakeM2(faults: Faults = {}) {
         notice("/v1/project/device/measure", { code: 0, distance: faults.distance ?? 27.23699951171875 });
         return { code: 0 };
       case "/v1/project/measure/control": return { code: 0 };
+      case "/v1/platform/camera/calibration/params": return { code: 0, data: { value: JSON.stringify(lens) } };
+      case "/v1/platform/camera/snap": return { code: 0, data: { filename: "/tmp/far.jpg" } };
+      case "/v1/platform/camera/live":
+        clearInterval(filming);
+        if (params.action === "start") {
+          let frame = 0;
+          filming = setInterval(() => {
+            if (frame === 3) laser.state = "WorkPlay";
+            if (frame === 40) laser.state = "Idle";
+            video.send(encodePayload(34, Buffer.concat([Buffer.from([0]), frame++ % 10 ? delta : keyframe])));
+          }, 40);
+        }
+        return { code: 0 };
       case "/v1/filetransfer/download":
+        served = data.filename.endsWith("global_calib.json") ? Buffer.from(JSON.stringify(position)) : data.filename.endsWith(".jpg") ? picture : calibrationFile;
+        if (served !== calibrationFile) return { code: 0, data: { filesize: served.length, digestdata: createHash("md5").update(served).digest("hex") } };
         return { code: 0, data: { filesize: calibrationFile.length, digestdata: createHash("md5").update(faults.damage ? "x" : calibrationFile).digest("hex") } };
       case "/v1/filetransfer/finish": return { code: 0 };
       case "/v1/filetransfer/upload":
@@ -127,8 +154,11 @@ async function fakeM2(faults: Faults = {}) {
     }
   };
   let received = 0;
+  let served = calibrationFile;
   sockets.on("connection", (socket, request) => {
-    if (request.url!.includes("function=file_stream")) files = socket; else main = socket;
+    if (request.url!.includes("function=file_stream")) files = socket;
+    else if (request.url!.includes("function=media_stream")) video = socket;
+    else main = socket;
     socket.on("message", data => {
       for (const { type, payload } of splitFrames(data as Buffer).frames) {
         if (type === 4) {
@@ -136,12 +166,12 @@ async function fakeM2(faults: Faults = {}) {
           if (message.url !== "/v1/user/ping") requests.push(message);
           socket.send(encodeFrame({ type: "response", transactionId: message.transactionId, ...answer(message) }));
         } else if (payload[0] === 1) {
-          const [half, header] = [Math.ceil(calibrationFile.length / 2), Buffer.alloc(7)];
+          const [half, header] = [Math.ceil(served.length / 2), Buffer.alloc(7)];
           for (const at of [0, half]) {
             header.writeUInt8(129, 0);
             header.writeUInt8(payload[1]!, 1);
             header.writeUIntBE(at, 2, 5);
-            socket.send(encodePayload(33, Buffer.concat([header, calibrationFile.subarray(at, at ? undefined : half)])));
+            socket.send(encodePayload(33, Buffer.concat([header, served.subarray(at, at ? undefined : half)])));
           }
         } else if (payload[0] === 129) {
           const at = payload.readUIntBE(2, 5);
@@ -162,7 +192,7 @@ async function fakeM2(faults: Faults = {}) {
   requests.length = 0;
   return {
     laser, requests, options, urls: () => requests.map(r => r.url),
-    stop: async () => { sockets.clients.forEach(c => c.terminate()); await new Promise(resolve => server.close(resolve)); }
+    stop: async () => { clearInterval(filming); sockets.clients.forEach(c => c.terminate()); await new Promise(resolve => server.close(resolve)); }
   };
 }
 
@@ -257,6 +287,44 @@ test("a mark can't be strong enough to cut, and only a cut needs the base plate 
     const { planId } = await planM2Job({ ...place, ...mark, previewPath: join(dir, "mark.svg") });
     assert.equal((await loadM2Job({ planId, ...uncovered }, m2.options)).loaded, true);
     assert.deepEqual([...new Set(m2.laser.file.toString().match(/S\d+F\d+/g))], ["S200F4800"]);
+  } finally {
+    await m2.stop();
+  }
+});
+
+test("finds bed positions in a photo and draws the job on it", async () => {
+  const camera = readCamera(lens, position);
+  assert.deepEqual(toPhoto(camera, [216, 169.5]).map(Math.round), [1296, 972]);
+  // 75 mm right of the middle: 0.5 of the distance, pushed out by 0.1 * 0.25.
+  assert.ok(Math.abs(toPhoto(camera, [291, 169.5])[0] - (1296 + 900 * 0.5 * 1.025)) < 0.01);
+  assert.ok(toPhoto(camera, [291, 169.5], 10)[0] > toPhoto(camera, [291, 169.5])[0], "higher material looks further out");
+  const m2 = await fakeM2();
+  try {
+    const { planId } = await plan();
+    const [photoPath, overlayPath] = [join(dir, "bed.jpg"), join(dir, "bed.svg")];
+    await photoM2({ photoPath, planId, overlayPath }, m2.options);
+    assert.deepEqual(await readFile(photoPath), picture);
+    assert.match(await readFile(overlayPath, "utf8"), /data:image\/jpeg;base64.*<path d="M/);
+    assert.ok(!m2.urls().some(url => /move|home|measure|upload|parameter|control/.test(url)));
+  } finally {
+    await m2.stop();
+  }
+});
+
+test("films a job from the button press until it ends", async () => {
+  const m2 = await fakeM2({ state: "WorkReady" });
+  try {
+    const videoPath = join(dir, "job.mp4");
+    const film = await filmM2Job({ videoPath, maxSeconds: 20 }, m2.options);
+    assert.equal(film.jobStarted, true);
+    assert.equal(film.stateAtEnd, "Idle");
+    assert.deepEqual([film.width, film.height], [1600, 1200]);
+    const file = await readFile(videoPath);
+    assert.equal(file.toString("latin1", 4, 8), "ftyp");
+    const offset = file.readUInt32BE(file.indexOf("stco") + 12);
+    assert.equal(file.toString("latin1", offset - 4, offset), "mdat");
+    await assert.rejects(filmM2Job({ videoPath: join(dir, "none.mp4"), maxSeconds: 5 }, m2.options), /No job is loaded/);
+    assert.throws(() => toMp4([{ atMs: 0, data: delta }]), /no usable video/);
   } finally {
     await m2.stop();
   }

@@ -99,7 +99,7 @@ const text = (value: unknown) => typeof value === "string" && value ? value : un
 
 /** Open one of the laser's channels. With `fingerprint`, refuse a machine whose certificate isn't the paired one. */
 export function openSocket(
-  host: string, port: number, id: number, channel: "instruction" | "file_stream", fingerprint?: string
+  host: string, port: number, id: number, channel: "instruction" | "file_stream" | "media_stream", fingerprint?: string
 ): Promise<{ socket: WebSocket; seen: string }> {
   return new Promise((resolve, reject) => {
     // The laser's certificate is signed by xTool's private authority, so it can't be checked the usual way.

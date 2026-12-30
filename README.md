@@ -163,13 +163,15 @@ These tools don't use Studio. They send only read requests from a fixed list, so
 
 | 工具 / Tool | 中文 | English |
 | --- | --- | --- |
-| `m2_plan_job` | 将 SVG 轮廓规划为 20W 切割任务并生成位置预览，不连接机器 | Plan a 20W cut from an SVG's outlines and save a picture of where it lands. Contacts nothing |
+| `m2_plan_job` | 将 SVG 轮廓规划为 20W 切割或浅标记任务并生成位置预览，不连接机器 | Plan a 20W cut or shallow mark from an SVG's outlines and save a picture of where it lands. Contacts nothing |
 | `m2_load_job` | 移动激光头测量材料高度，然后将任务装载到 M2 等待。必须由现场人员按机器按钮启动 | Move the head to measure the material, then leave the job waiting on the M2. Someone at the laser starts it with its button |
+| `m2_photo` | 用顶部摄像头拍摄工作台，并可在照片上标出任务位置 | Photograph the bed, and optionally draw a planned job where it will land |
+| `m2_film_job` | 拍摄已装载的任务直到结束，保存为 MP4 | Film the loaded job until it ends, and save an MP4 |
 | `m2_cancel_job` | 停止并卸载 M2 上等待或运行中的任务 | Stop and unload the job waiting or running on the M2 |
 
-默认关闭，设置环境变量 `XTOOL_M2_JOBS=1` 后启用。仅支持 20W 蓝光激光头在平台上沿线切割，不支持填充雕刻和图片。没有远程启动命令。
+默认关闭，设置环境变量 `XTOOL_M2_JOBS=1` 后启用。仅支持 20W 蓝光激光头在平台上沿线切割或浅标记，不支持填充雕刻和图片。没有远程启动命令。
 
-Off unless you set the environment variable `XTOOL_M2_JOBS=1`. Only line cuts with the 20W blue laser on the flat bed are supported, not filled engraving or images. There is no remote start.
+Off unless you set the environment variable `XTOOL_M2_JOBS=1`. Only line cuts and marks with the 20W blue laser on the flat bed are supported, not filled engraving or images. There is no remote start.
 
 ### 本地文件 · Local project files
 
