@@ -19,7 +19,7 @@ import {
   allLines, bed, boxOf, buildGcode, checkGcode, checkSize, describeJob, estimateSeconds, headPosition, overlaps, peakEnergy, previewSvg,
   readCalibration, runUpMm, travel, within, type Box, type Calibration, type Operation, type Point
 } from "./m2-job.js";
-import { listJobs, markedArea, materialBox, openJob, readJob, saveJob, updateJob, usedAreas, type Job, type Material } from "./m2-store.js";
+import { listJobs, markedArea, materialBox, openJob, readJob, saveJob, updateJob, usedAreas, withLaserLock, type Job, type Material } from "./m2-store.js";
 import { toMp4, type VideoChunk } from "./mp4.js";
 
 const actions = {
@@ -443,7 +443,7 @@ export async function loadM2Job(
   }
   const at = { left: measureXMm, top: measureYMm, right: measureXMm, bottom: measureYMm };
   if (!within(at, materialBox(material))) throw new Error("Measure at a point on the material.");
-  return withPairedLaser(host, options, connect, async (laser, target) => {
+  return withPairedLaser(host, options, connect, (laser, target) => withLaserLock(target, options, async () => {
     await laser.requireReady();
     const jobsDone = await laser.jobsDone();
     const calibration = await laser.calibration();
@@ -489,7 +489,7 @@ export async function loadM2Job(
       next: "The job is waiting on the laser. Pressing the laser's button starts it, so only a person standing there should. " +
         "Use m2_watch_job to follow it, or m2_cancel_job to unload it."
     };
-  });
+  }));
 }
 
 const isPaused = (state: string) => /pause/i.test(state);
@@ -558,7 +558,7 @@ export async function closeUpM2Job({ host }: { host?: string }, options: M2Optio
     if (job?.outcome !== "finished") {
       throw new Error("The last job isn't known to have finished, so there is nothing to photograph. Follow it with m2_watch_job first.");
     }
-    return { host: target, jobId: job.id, name: job.name, ...await closeUpOf(job, laser, options) };
+    return { host: target, jobId: job.id, name: job.name, ...await withLaserLock(target, options, () => closeUpOf(job, laser, options)) };
   });
 }
 

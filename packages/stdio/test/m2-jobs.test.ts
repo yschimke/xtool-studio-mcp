@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -14,7 +14,7 @@ import { fillRows, photoRows, placeJob, readLayers, readSvg, type Layer } from "
 import { allLines, boxOf, buildGcode, checkGcode, checkSize, estimateSeconds, order, peakEnergy, type Operation, type Point } from "../src/m2-job.js";
 import { readCamera, toPhoto } from "../src/m2-camera.js";
 import { cancelM2Job, closeUpM2Job, closeUpSpots, filmM2Job, loadM2Job, pauseM2Job, photoM2, planM2Job, planM2TestGrid, repeatM2Job, watchM2Job } from "../src/m2-send.js";
-import { findSpot, listJobs, listSettings, saveSettings } from "../src/m2-store.js";
+import { findSpot, listJobs, listSettings, saveSettings, withLaserLock } from "../src/m2-store.js";
 import { toMp4 } from "../src/mp4.js";
 
 const calibration = { offsetX: 0.365405, offsetY: 0.819409, maxDistance: 31.1965 };
@@ -98,12 +98,12 @@ async function fakeM2(faults: Faults = {}) {
   const calibrationFile = Buffer.from(JSON.stringify({ maxZVDistance: 31.1965, touch_offset_x: 0.365405, touch_offset_y: 0.819409 }));
   const server = createServer(tls);
   const sockets = new WebSocketServer({ server });
-  let main: WebSocket;
+  const mains = new Set<WebSocket>();
   let files: WebSocket;
   let video: WebSocket;
   let filming: NodeJS.Timeout | undefined;
   let upload: Request["data"] | undefined;
-  const notice = (name: string, info: unknown) => setTimeout(() => main.send(encodeFrame({ type: "request", method: "NOTIFY", params: {}, data: [{ info, level: "NOTICE", name }] })), 5);
+  const notice = (name: string, info: unknown) => setTimeout(() => mains.forEach(main => main.send(encodeFrame({ type: "request", method: "NOTIFY", params: {}, data: [{ info, level: "NOTICE", name }] }))), 5);
   const ask = (at: number, size: number) => {
     const request = Buffer.alloc(10);
     request.writeUInt8(1, 0);
@@ -175,7 +175,10 @@ async function fakeM2(faults: Faults = {}) {
   sockets.on("connection", (socket, request) => {
     if (request.url!.includes("function=file_stream")) files = socket;
     else if (request.url!.includes("function=media_stream")) video = socket;
-    else main = socket;
+    else {
+      mains.add(socket);
+      socket.on("close", () => mains.delete(socket));
+    }
     socket.on("message", data => {
       for (const { type, payload } of splitFrames(data as Buffer).frames) {
         if (type === 4) {
@@ -515,6 +518,50 @@ test("plans a labelled test grid, one setting per square", async () => {
   const tried = await planM2TestGrid({ ...place(), leftMm: 60, grid: { ...grid, powers: [20, 60], speeds: [240], label: undefined } });
   assert.equal(tried.warnings, undefined);
   assert.deepEqual(planned.legend[4], { row: 2, column: 2, powerPercent: 20, speedMmS: 200 });
+});
+
+test("finishes every pass of a hole before cutting around it", () => {
+  const square = (x: number, size: number): Point[] => [[x, x], [x + size, x], [x + size, x + size], [x, x + size], [x, x]];
+  const job: Operation[] = [{ kind: "cut", settings: { ...settings, passes: 3 }, lines: order([square(20, 40), square(30, 10)]) }];
+  const gcode = buildGcode(job, calibration, 25);
+  checkGcode(gcode, job, calibration, 25);
+  const starts = [...gcode.matchAll(/G0X([\d.]+)Y[\d.]+\nG1/g)].map(match => Math.round(Number(match[1])));
+  assert.deepEqual(starts, [30, 30, 30, 20, 20, 20]);
+});
+
+test("gives the laser one job at a time", async () => {
+  const m2 = await fakeM2();
+  try {
+    const plans = [await plan(), await plan({ kind: "score", ...light })];
+    const results = await Promise.allSettled(plans.map(({ planId }) => loadM2Job({ planId, ...spot }, m2.options)));
+    const loaded = results.findIndex(({ status }) => status === "fulfilled");
+    const refused = results[1 - loaded] as PromiseRejectedResult;
+    assert.match(String(refused.reason), /already being given a job/);
+    assert.equal(m2.requests.filter(r => r.url === "/v1/project/process/parameter").length, 1);
+    assert.ok(!m2.requests.some(r => JSON.stringify(r).includes("CANCEL")), "the refused call leaves the other's job alone");
+    assert.match(m2.laser.file.toString(), loaded ? /S200F4800/ : /S1000F480/);
+    assert.ok(!(await readdir(join(m2.options.storePath, ".."))).some(name => name.includes(".lock")));
+  } finally {
+    await m2.stop();
+  }
+});
+
+test("respects another server's lock, and clears one left behind", async () => {
+  const folder = await mkdtemp(join(dir, "lock-"));
+  const options = { storePath: join(folder, "m2.json") };
+  const path = join(folder, "m2-busy-10.0.0.1.lock");
+  const run = () => withLaserLock("10.0.0.1", options, async () => "ran");
+  // The parent process is another live program.
+  await writeFile(path, String(process.ppid));
+  await assert.rejects(run(), /already being given a job/);
+  assert.equal(await withLaserLock("10.0.0.2", options, async () => "ran"), "ran");
+  const old = new Date(Date.now() - 11 * 60_000);
+  await utimes(path, old, old);
+  assert.equal(await run(), "ran");
+  await writeFile(path, execFileSync(process.execPath, ["-p", "process.pid"]));
+  assert.equal(await run(), "ran");
+  await assert.rejects(withLaserLock("10.0.0.1", options, async () => { throw new Error("failed inside"); }), /failed inside/);
+  assert.deepEqual(await readdir(folder), []);
 });
 
 test("follows a job to its end, remembers it, and can plan it again", async () => {
