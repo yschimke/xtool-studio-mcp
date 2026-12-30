@@ -59,7 +59,7 @@ async function fakeLaser(answer: (request: Request) => Answer, { mode = "Idle", 
 const allowed = new Set([
   "/v1/user/ping", "/v1/user/parity", "/v1/user/auth-status", "/v1/platform/device/machine-info",
   "/v1/project/running/status", "/v1/project/peripheral/lid", "/v1/project/laser-head/info",
-  "/v1/project/laser-head/get-temp", "/v1/project/process/statistics", "/v1/platform/device/alarm"
+  "/v1/project/laser-head/get-temp", "/v1/project/process/statistics"
 ]);
 const assertOnlyReads = (requests: Request[]) => {
   assert.ok(requests.length);
@@ -92,7 +92,8 @@ test("pairs with a button press, then reads status, sending only reads", async (
     }
     if (sessionToken !== "s2") return { code: 403, message: "session token invalid or expired" };
     if (url === "/v1/project/peripheral/lid") return { code: 0, data: { state: "on" } };
-    if (url === "/v1/platform/device/alarm") return { code: 5, message: "nope" };
+    if (url === "/v1/project/running/status") return { code: 0, data: { state: "Working" } };
+    if (url === "/v1/project/laser-head/get-temp") return { code: 5, message: "nope" };
     return { code: 0, data: { url } };
   });
   const options = { storePath: join(dir, "paired", "m2.json"), port: laser.port };
@@ -104,9 +105,9 @@ test("pairs with a button press, then reads status, sending only reads", async (
     assert.equal((await stat(options.storePath)).mode & 0o777, process.platform === "win32" ? 0o666 : 0o600);
 
     const status = await readM2Status({}, options);
-    assert.equal(status.mode, "Idle");
+    assert.equal(status.mode, "Working");
     assert.deepEqual(status.readings.lid, { state: "on" });
-    assert.match(status.unavailable!.alarm!, /5 nope/);
+    assert.match(status.unavailable!.headTemperature!, /5 nope/);
     assert.ok(!JSON.stringify(status).includes("kept"));
     assertOnlyReads(laser.requests);
   } finally {

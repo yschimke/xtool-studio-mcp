@@ -26,7 +26,7 @@ export function registerM2Tools(server: McpServer, options: M2Options = {}): voi
   }, args => run(() => pairM2(args, options)));
 
   server.registerTool("m2_status", {
-    description: "Read a paired xTool M2's status over the network, without xTool Studio: mode, running job, lid, fitted head, head temperature, usage totals, and alarms. Values are the laser's own. It cannot move the head, fire the laser, start a job, or change a setting.",
+    description: "Read a paired xTool M2's status over the network, without xTool Studio: mode, running job, lid, fitted head, head temperature, and usage totals. Values are the laser's own. It cannot move the head, fire the laser, start a job, or change a setting.",
     inputSchema: { host },
     annotations: { readOnlyHint: true, openWorldHint: true }
   }, args => run(() => readM2Status(args, options)));

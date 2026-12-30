@@ -22,8 +22,7 @@ const reads = {
   lid: "/v1/project/peripheral/lid",
   head: "/v1/project/laser-head/info",
   headTemperature: "/v1/project/laser-head/get-temp",
-  statistics: "/v1/project/process/statistics",
-  alarm: "/v1/platform/device/alarm"
+  statistics: "/v1/project/process/statistics"
 } as const;
 type Read = keyof typeof reads;
 
@@ -190,7 +189,7 @@ class M2Connection {
   }
 
   async status() {
-    const names = ["machine", "running", "lid", "head", "headTemperature", "statistics", "alarm"] as const;
+    const names = ["machine", "running", "lid", "head", "headTemperature", "statistics"] as const;
     const readings: Record<string, unknown> = {};
     const unavailable: Record<string, string> = {};
     for (const name of names) {
@@ -280,7 +279,7 @@ export async function pairM2(
       return { paired: true, alreadyPaired, host: target, saved: Boolean(kept) };
     };
     try {
-      // The laser usually announces its mode on connecting. Asking to pair interrupts it, so don't during a job.
+      // Asking to pair interrupts the laser, so don't when it announces a job. It may announce nothing before pairing.
       await delay(1000);
       if (laser.mode && busyMode.test(laser.mode)) {
         throw new Error(`The laser is busy (${laser.mode}). Pair when it is idle.`);
@@ -331,7 +330,7 @@ export async function readM2Status({ host }: { host?: string }, options: M2Optio
     }
     const { readings, unavailable } = await laser.status();
     return {
-      host: target, mode: laser.mode ?? null, readAt: new Date().toISOString(), readings,
+      host: target, mode: text(record(readings.running).state) ?? laser.mode ?? null, readAt: new Date().toISOString(), readings,
       ...(Object.keys(unavailable).length ? { unavailable } : {})
     };
   } finally {

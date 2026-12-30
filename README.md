@@ -153,7 +153,7 @@ The response lists closed and open projects in `closed` and `remaining`. If the 
 | 工具 / Tool | 中文 | English |
 | --- | --- | --- |
 | `m2_pair` | 通过局域网与 M2 配对，需要在机器上按一次按钮 | Pair with an M2 over the local network. Needs one press of the button on the laser |
-| `m2_status` | 读取已配对 M2 的状态、舱盖、加工头、温度和报警 | Read a paired M2's mode, lid, fitted head, temperature, and alarms |
+| `m2_status` | 读取已配对 M2 的状态、舱盖、加工头、温度和累计使用量 | Read a paired M2's mode, lid, fitted head, temperature, and usage totals |
 
 这两个工具不经过 Studio，只发送固定列表中的读取请求，不能移动加工头、出光、启动任务或修改设置。首次配对时传入激光机的 IPv4 地址，或设置 `XTOOL_M2_HOST`。配对信息保存在 `~/.config/xtool-studio-mcp/m2.json`，仅当前用户可读。该协议并非官方公开，固件更新可能使其失效。
 
