@@ -29,7 +29,12 @@ type Area = { lines: Point[][]; evenOdd: boolean };
 type Stroke = { width: number; join: string; cap: string; miterLimit: number };
 type Shape = { lines: Point[][]; fill?: string; stroke?: string; pen: Stroke; unevenStroke?: boolean; evenOdd: boolean };
 
-const named: Record<string, string> = { black: "#000000", white: "#ffffff", red: "#ff0000", lime: "#00ff00", green: "#008000", blue: "#0000ff" };
+/** CSS's basic colors. Others are refused by name, so that a layer's color can't miss a shape spelled differently. */
+const named: Record<string, string> = {
+  black: "#000000", silver: "#c0c0c0", gray: "#808080", grey: "#808080", white: "#ffffff", maroon: "#800000", red: "#ff0000", purple: "#800080",
+  fuchsia: "#ff00ff", magenta: "#ff00ff", green: "#008000", lime: "#00ff00", olive: "#808000", yellow: "#ffff00", navy: "#000080", blue: "#0000ff",
+  teal: "#008080", aqua: "#00ffff", cyan: "#00ffff", orange: "#ffa500"
+};
 
 export function normalizeColor(value: string | undefined): string | undefined {
   const color = value?.trim().toLowerCase();
@@ -39,7 +44,7 @@ export function normalizeColor(value: string | undefined): string | undefined {
   const rgb = color.match(/^rgb\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)\s*\)$/);
   if (rgb) return `#${rgb.slice(1).map(n => Number(n).toString(16).padStart(2, "0")).join("")}`;
   // Patterns, gradients and see-through colors don't cover the whole shape, so treating them as solid would burn too much.
-  if (!/^#[\da-f]{6}$|^[a-z]+$/.test(color) || color === "currentcolor") throw new Error(`"${value}" isn't a plain solid color. Use one like #ff0000.`);
+  if (!/^#[\da-f]{6}$/.test(color)) throw new Error(`"${value}" isn't a solid color this can read. Write it like #ff0000.`);
   return color;
 }
 

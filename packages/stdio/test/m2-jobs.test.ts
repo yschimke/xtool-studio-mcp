@@ -362,6 +362,8 @@ test("reads transforms, inherited colors and scaled pages, and refuses what it c
   assert.throws(() => readSvg('<svg width="10mm" height="10mm"/>'), /viewBox/);
   assert.throws(() => readSvg(svg('<rect width="10mm" height="5"/>')), /without units/);
   assert.throws(() => readSvg('<svg width="10mm" height="10mm" transform="scale(2)"/>'), /outermost/);
+  assert.deepEqual(["yellow", "#FF0", "rgb(255, 255, 0)"].map(color => readSvg(svg(`<path fill="${color}" d="M0 0h1"/>`))[0]!.fill), Array(3).fill("#ffff00"));
+  assert.throws(() => readSvg(svg('<path fill="tomato" d="M0 0h1"/>')), /Write it like/);
   assert.equal(readSvg(svg('<path style="display:none !important" d="M0 0h1"/>')).length, 0);
   assert.throws(() => order(Array.from({ length: 2001 }, (_, i): Point[] => [[i, 0], [i, 1]])), /too many lines/);
 });
