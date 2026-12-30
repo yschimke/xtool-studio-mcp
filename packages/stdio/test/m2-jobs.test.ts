@@ -94,7 +94,7 @@ async function fakeM2(faults: Faults = {}) {
   let video: WebSocket;
   let filming: NodeJS.Timeout | undefined;
   let upload: Request["data"] | undefined;
-  const notice = (name: string, info: unknown) => setTimeout(() => main.send(encodeFrame({ type: "request", method: "REPORT", url: name, data: { info, level: "NOTICE", name } })), 5);
+  const notice = (name: string, info: unknown) => setTimeout(() => main.send(encodeFrame({ type: "request", method: "NOTIFY", params: {}, data: [{ info, level: "NOTICE", name }] })), 5);
   const ask = (at: number, size: number) => {
     const request = Buffer.alloc(10);
     request.writeUInt8(1, 0);
@@ -111,14 +111,20 @@ async function fakeM2(faults: Faults = {}) {
       case "/v1/project/peripheral/lid": return { code: 0, data: { state: laser.lidOpen } };
       case "/v1/project/peripheral/pallet": return { code: 0, data: { raiseKit_connected: false } };
       case "/v1/project/laser-head/info": return { code: 0, data: { type: faults.head ?? "LASER_BLUE_20W", sn: "HEAD1" } };
-      case "/v1/project/control/absolute-move": laser.at = data.coor; notice("/v1/project/device/move/finish", {}); return { code: 0 };
-      case "/v1/project/control/home": notice("/v1/project/device/go-home/result", {}); return { code: 0 };
+      case "/v1/project/control/absolute-move": {
+        const stay = data.coor.x === laser.at.x && data.coor.y === laser.at.y;
+        laser.at = data.coor;
+        notice("/v1/project/device/move/finish", { code: stay ? -2 : 0 });
+        return { code: 0 };
+      }
+      case "/v1/project/device/coordinate": return { code: 0, data: { ...laser.at, z: 0 } };
+      case "/v1/project/control/home": notice("/v1/project/device/go-home/result", { code: 0 }); return { code: 0 };
       case "/v1/project/measure/execute":
         laser.measuredAt = laser.at;
         if (faults.openLidAfterMeasuring) laser.lidOpen = true;
         notice("/v1/project/device/measure", { code: 0, distance: faults.distance ?? 27.23699951171875 });
         return { code: 0 };
-      case "/v1/project/measure/control": return { code: 0 };
+      case "/v1/project/measure/control": laser.at = { x: 0, y: 0 }; return { code: 0 };
       case "/v1/platform/camera/calibration/params": return { code: 0, data: { value: JSON.stringify(lens) } };
       case "/v1/platform/camera/snap": return { code: 0, data: { filename: "/tmp/far.jpg" } };
       case "/v1/platform/camera/live":

@@ -33,7 +33,7 @@ const actions = {
   video: ["POST", "/v1/platform/camera/live"]
 } as const;
 
-const checks = { pallet: "/v1/project/peripheral/pallet", lens: "/v1/platform/camera/calibration/params" } as const;
+const checks = { pallet: "/v1/project/peripheral/pallet", lens: "/v1/platform/camera/calibration/params", position: "/v1/project/device/coordinate" } as const;
 
 const moveDone = "/v1/project/device/move/finish";
 const homeDone = "/v1/project/device/go-home/result";
@@ -60,11 +60,12 @@ class JobConnection extends M2Connection {
   protected override receive(message: Record<string, unknown>) {
     super.receive(message);
     if (message.type === "response") return;
-    const data = record(message.data);
-    for (const listener of this.events) {
-      if (typeof message.url === "string") listener(message.url, data);
-      if (typeof data.name === "string") listener(data.name, data);
-      for (const key of Object.keys(data)) if (key.startsWith("/")) listener(key, record(data[key]));
+    // The M2 announces finished actions as a list of notices, each with its own name.
+    for (const data of Array.isArray(message.data) ? message.data.map(record) : [record(message.data)]) {
+      for (const listener of this.events) {
+        if (typeof message.url === "string") listener(message.url, data);
+        if (typeof data.name === "string") listener(data.name, data);
+      }
     }
   }
 
@@ -87,7 +88,10 @@ class JobConnection extends M2Connection {
     announced.catch(() => {});
     try {
       await action();
-      return await announced;
+      const result = await announced;
+      const code = record(result.info).code;
+      if (code !== undefined && code !== 0) throw new Error(`The laser reported a problem: ${event} gave ${String(code)}.`);
+      return result;
     } finally {
       clearTimeout(timer);
       this.events.delete(listener);
@@ -124,6 +128,9 @@ class JobConnection extends M2Connection {
   }
 
   async moveTo([x, y]: Point) {
+    // Asking the head to go where it already is fails with -2. It returns to the corner by itself after measuring.
+    const at = await this.request("GET", checks.position, {}, {}, 5000);
+    if (at.code === 0 && Math.hypot(Number(at.data.x) - x, Number(at.data.y) - y) < 0.01 && Math.abs(Number(at.data.z)) < 0.01) return;
     await this.actUntil(moveDone, 60000, () => this.act("move", { coor: { x, y, z: 0 }, speed: 6000 }));
   }
 
@@ -131,6 +138,8 @@ class JobConnection extends M2Connection {
   async distanceAt(point: Point): Promise<number> {
     await this.moveTo(point);
     await this.actUntil(homeDone, 30000, () => this.act("raiseHead", {}, { axis: "Z" }));
+    // Studio waits 0.4 seconds here.
+    await delay(500);
     let result: Record<string, unknown>;
     try {
       result = await this.actUntil(measureDone, 60000, () => this.act("measure", {
@@ -443,7 +452,7 @@ export async function filmM2Job(
     const chunks = await laser.film(async () => {
       state = await laser.state();
       started ||= state === "WorkPlay";
-      return Date.now() > deadline || (state !== "WorkReady" && state !== "WorkPlay" && !/pause/i.test(state));
+      return Date.now() > deadline || !/^(WorkReady|WorkPlay|Moving)$|pause/i.test(state);
     });
     const { file, ...video } = toMp4(chunks);
     await writeFile(videoPath, file, { flag: "wx" });
