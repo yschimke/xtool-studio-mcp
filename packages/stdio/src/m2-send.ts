@@ -294,28 +294,34 @@ class JobConnection extends M2Connection {
   /** Collect live video until `finished` returns true. */
   async film(finished: () => Promise<boolean>): Promise<VideoChunk[]> {
     const { host, port, id, fingerprint } = this.paired;
-    const { socket } = await openSocket(host, port, id, "media_stream", fingerprint);
     const chunks: VideoChunk[] = [];
-    let buffer: Buffer = Buffer.alloc(0);
     let bytes = 0;
-    let closed = false;
-    socket.on("close", () => { closed = true; });
-    socket.on("message", data => {
-      const { frames, rest } = splitFrames(Buffer.concat([buffer, data as Buffer]));
-      buffer = Buffer.from(rest);
-      for (const { type, payload } of frames) {
-        // The first byte is the camera's number.
-        if (type !== videoFrame || payload.length < 2 || bytes > maxVideoBytes) continue;
-        bytes += payload.length;
-        chunks.push({ atMs: performance.now(), data: Buffer.from(payload.subarray(1)) });
+    let done = false;
+    // The M2 closes a video stream after about a minute, so open another until the job ends.
+    while (!done && bytes <= maxVideoBytes) {
+      const { socket } = await openSocket(host, port, id, "media_stream", fingerprint);
+      const before = bytes;
+      let buffer: Buffer = Buffer.alloc(0);
+      let closed = false;
+      socket.on("close", () => { closed = true; });
+      socket.on("message", data => {
+        const { frames, rest } = splitFrames(Buffer.concat([buffer, data as Buffer]));
+        buffer = Buffer.from(rest);
+        for (const { type, payload } of frames) {
+          // The first byte is the camera's number.
+          if (type !== videoFrame || payload.length < 2 || bytes > maxVideoBytes) continue;
+          bytes += payload.length;
+          chunks.push({ atMs: performance.now(), data: Buffer.from(payload.subarray(1)) });
+        }
+      });
+      try {
+        await this.act("video", {}, { name: "far", action: "start" });
+        while (!closed && bytes <= maxVideoBytes && !(done = await finished())) await delay(500);
+        if (!closed) await this.act("video", {}, { name: "far", action: "stop" });
+      } finally {
+        socket.terminate();
       }
-    });
-    try {
-      await this.act("video", {}, { name: "far", action: "start" });
-      while (!closed && bytes <= maxVideoBytes && !(await finished())) await delay(500);
-      if (!closed) await this.act("video", {}, { name: "far", action: "stop" });
-    } finally {
-      socket.terminate();
+      if (!done && bytes === before) throw new Error("The laser stopped sending video.");
     }
     return chunks;
   }
@@ -449,6 +455,13 @@ export async function filmM2Job(
     let started = false;
     let state = await laser.state();
     if (state !== "WorkReady" && state !== "WorkPlay") throw new Error(`No job is loaded or running (${state}).`);
+    // Don't film the wait for the button: it can be long, and video fills memory quickly.
+    while (state === "WorkReady" && Date.now() < deadline) {
+      await delay(300);
+      state = await laser.state();
+    }
+    if (state === "WorkReady") throw new Error("The job wasn't started in time, so there is no video.");
+    started = state === "WorkPlay";
     const chunks = await laser.film(async () => {
       state = await laser.state();
       started ||= state === "WorkPlay";
