@@ -21,6 +21,7 @@ private final class FakeStudio: StudioScreen {
     /// Text beside the open project's tab, and whether closing it makes Studio ask about unsaved changes.
     var tabTitles = ["Other", "My tag"]
     var hasUnsavedChanges = false
+    var otherTabOpen = true
     var prompt: [UINode] = []
     private var isClosed = false
     private var nodes: [UINode] = []
@@ -67,7 +68,7 @@ private final class FakeStudio: StudioScreen {
         list += [
             // Another open tab. Its controls stay readable while it is behind.
             UINode(handle: 0, depth: 1, role: "AXWebArea", title: "Other - xTool Studio",
-                   url: "atomm://renderer/editor/?path=/Users/me/Other.xs&type=localClient"),
+                   url: otherTabOpen ? "atomm://renderer/editor/?path=/Users/me/Other.xs&type=localClient" : "atomm://renderer/home"),
             node(2, "AXButton", "Preview", id: "preview")
         ]
         if !isClosed {
@@ -85,9 +86,15 @@ private final class FakeStudio: StudioScreen {
         actions.append("\(action) \(nodes[handle].role) \(nodes[handle].text.isEmpty ? nodes[handle].identifier ?? "" : nodes[handle].text)")
         if nodes[handle].identifier == "layer-object" { panelOpen = true }
         if nodes[handle].identifier == "close My tag" {
-            if hasUnsavedChanges { prompt = ["Cancel", "Don't Save", "Save"].map { node(3, "AXButton", $0) } } else { isClosed = true }
+            // Studio 1.11.9 asks in the tab strip's page, which it then moves in front of the project.
+            if hasUnsavedChanges {
+                prompt = [
+                    UINode(handle: 0, depth: 1, role: "AXWebArea", title: "electron-renderer", url: "atomm://renderer/shell"),
+                    node(3, "AXGroup", "You have unsaved changes"), node(4, "AXHeading", "You have unsaved changes")
+                ] + ["Discard", "Save", "Close"].map { node(4, "AXButton", $0) }
+            } else { isClosed = true }
         }
-        if nodes[handle].text == "Don't Save" { isClosed = true }
+        if nodes[handle].text == "Discard" { isClosed = true }
         if action == "AXShowMenu" {
             menu = [
                 UINode(handle: 0, depth: 2, role: "AXMenuItem", title: "Rename"),
@@ -225,12 +232,20 @@ final class CommandTests: XCTestCase {
         studio.hasUnsavedChanges = true
         XCTAssertEqual(try run(.close(path: path, discard: false)), "save_prompt_pending")
         XCTAssertEqual(studio.actions, ["AXPress AXGroup close My tag"])
-        // The open question could belong to any project by now, so a later request does not answer it.
+        // With another project open, the question could be about either, so a later request does not answer it.
         XCTAssertEqual(try run(.close(path: path, discard: true)), "save_prompt_pending")
         XCTAssertEqual(studio.actions.count, 1)
-        studio.prompt = []
+        studio.otherTabOpen = false
+        XCTAssertEqual(try run(.close(path: path, discard: false)), "save_prompt_pending")
+        XCTAssertEqual(studio.actions.count, 1)
         XCTAssertEqual(try run(.close(path: path, discard: true)), "discarded")
-        XCTAssertEqual(studio.actions.last, "AXPress AXButton Don't Save")
+        XCTAssertEqual(studio.actions.last, "AXPress AXButton Discard")
+    }
+
+    func testCloseCanDiscardInOneStep() throws {
+        studio.hasUnsavedChanges = true
+        XCTAssertEqual(try run(.close(path: path, discard: true)), "discarded")
+        XCTAssertEqual(studio.actions, ["AXPress AXGroup close My tag", "AXPress AXButton Discard"])
     }
 
     func testCloseStopsWhenTabsShareATitle() throws {

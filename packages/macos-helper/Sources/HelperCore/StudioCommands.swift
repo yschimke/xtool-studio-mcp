@@ -120,24 +120,36 @@ public struct StudioCommands {
         let matches = documents(in: windows).filter { $0.path == path }
         guard matches.count == 1 else { return matches.isEmpty ? "project_not_found" : "ambiguous" }
         guard matches[0].isComplete else { throw Self.incomplete }
-        // A question that is already open may be about another project, so answering it could lose that one's changes.
-        guard Self.discardButtons(windows).isEmpty else { return "save_prompt_pending" }
+        if let question = Self.unsavedQuestion(windows) {
+            // An open question does not name its project, so with several open, answering it could lose another one's changes.
+            guard discard, documents(in: windows).count == 1 else { return "save_prompt_pending" }
+            return try press(Self.discardButtons(question)) == "invoked" ? "discarded" : "discard_control_unavailable"
+        }
         guard try press(Self.closeControls(windows, title: matches[0].title)) == "invoked" else { return "close_control_unavailable" }
         var discarded = false
         for _ in 0..<8 {
             let windows = try screen.readWindows()
             if !documents(in: windows).contains(where: { $0.path == path }) { break }
-            let buttons = Self.discardButtons(windows)
-            guard !buttons.isEmpty, !discarded else { continue }
+            guard !discarded, let question = Self.unsavedQuestion(windows) else { continue }
             guard discard else { return "save_prompt_pending" }
-            guard try press(buttons) == "invoked" else { return "discard_control_unavailable" }
+            guard try press(Self.discardButtons(question)) == "invoked" else { return "discard_control_unavailable" }
             discarded = true
         }
         return discarded ? "discarded" : "invoked"
     }
 
-    private static func discardButtons(_ windows: [UIWindow]) -> [UINode] {
-        windows.flatMap { buttons($0.nodes, ["Don't Save", "Don't save", "Don’t Save", "Don’t save", "不保存"]) }
+    /// The controls of Studio's question about unsaved changes, or nil when it is not open.
+    private static func unsavedQuestion(_ windows: [UIWindow]) -> [UINode]? {
+        for window in windows {
+            if let index = window.nodes.firstIndex(where: {
+                $0.role == "AXGroup" && ["You have unsaved changes", "Unsaved changes", "内容未保存"].contains($0.text)
+            }) { return descendants(window.nodes, of: index) }
+        }
+        return nil
+    }
+
+    private static func discardButtons(_ question: [UINode]) -> [UINode] {
+        buttons(question, ["Discard", "Don't Save", "Don't save", "不保存"])
     }
 
     /// The tab strip is a page of its own. A tab's close control is the unnamed icon right after its title.
