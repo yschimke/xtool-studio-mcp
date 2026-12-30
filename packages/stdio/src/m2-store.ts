@@ -18,6 +18,8 @@ export const materialBox = ({ leftMm, topMm, widthMm, heightMm }: Material): Box
 
 export type Job = {
   id: string; name: string; host: string; material: Material; estimatedSeconds: number; loadedAt: string;
+  /** Measured height of the material's surface above the base plate. */
+  surfaceMm?: number;
   /** Finished jobs on the laser's own counter when this one was loaded. */
   jobsDone?: number;
   startedAt?: string; endedAt?: string; outcome?: string; tookSeconds?: number;
@@ -59,7 +61,7 @@ export async function listJobs(options: M2Options): Promise<Job[]> {
 }
 
 export async function saveJob(
-  { job, ...about }: Pick<Job, "name" | "host" | "material" | "estimatedSeconds" | "jobsDone"> & { job: Operation[] }, options: M2Options
+  { job, ...about }: Pick<Job, "name" | "host" | "material" | "estimatedSeconds" | "jobsDone" | "surfaceMm"> & { job: Operation[] }, options: M2Options
 ): Promise<string> {
   const folder = jobsFolder(options);
   await mkdir(folder, { recursive: true, mode: 0o700 });
@@ -89,6 +91,10 @@ export async function readJob(id: string, options: M2Options): Promise<{ name: s
   if (!about || !job) throw new Error("That job isn't remembered. Use m2_job_history to list the ones that are.");
   return { name: about.name, job };
 }
+
+/** Where a job landed, in bed coordinates. */
+export const markedArea = ({ area, material: { leftMm, topMm } }: Job): Box =>
+  ({ left: area.left + leftMm, top: area.top + topMm, right: area.right + leftMm, bottom: area.bottom + topMm });
 
 /** The last job loaded on this laser, unless it is already known to be over. */
 export async function openJob(host: string, options: M2Options): Promise<Job | undefined> {

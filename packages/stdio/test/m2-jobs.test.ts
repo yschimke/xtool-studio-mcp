@@ -532,6 +532,8 @@ test("follows a job to its end, remembers it, and can plan it again", async () =
     const done = await watchM2Job({ waitSeconds: 5 }, m2.options);
     assert.deepEqual([done.over, "outcome" in done && done.outcome, "tookSeconds" in done && done.tookSeconds], [true, "finished", 24]);
     const [remembered] = await listJobs(m2.options);
+    assert.deepEqual("closeUp" in done && done.closeUp, { ready: true, markedMm: { left: 10, top: 20, right: 40, bottom: 40 }, surfaceAboveBaseMm: remembered!.surfaceMm });
+    assert.ok(Math.abs(remembered!.surfaceMm! - 3) < 1, String(remembered!.surfaceMm));
     assert.deepEqual([remembered!.id, remembered!.outcome, remembered!.area], [jobId, "finished", { left: 5, top: 5, right: 35, bottom: 25 }]);
 
     // The next job goes beside it, and planning on top of it warns.
@@ -568,6 +570,22 @@ test("tells a stopped job from a finished one", async () => {
     m2.laser.state = "Idle";
     const result = await watchM2Job({ waitSeconds: 5 }, m2.options);
     assert.equal("outcome" in result && result.outcome, "stopped early");
+  } finally {
+    await m2.stop();
+  }
+});
+
+test("says close-ups aren't possible when the lid is open", async () => {
+  const m2 = await fakeM2();
+  try {
+    const { planId } = await plan();
+    await loadM2Job({ planId, ...spot }, m2.options);
+    m2.laser.state = "WorkPlay";
+    await watchM2Job({ waitSeconds: 0 }, m2.options);
+    Object.assign(m2.laser, { state: "Idle", lidOpen: true, count: m2.laser.count + 1 });
+    const { closeUp } = await watchM2Job({ waitSeconds: 0 }, m2.options) as { closeUp: { ready: boolean; why: string } };
+    assert.equal(closeUp.ready, false);
+    assert.match(closeUp.why, /lid is open/);
   } finally {
     await m2.stop();
   }

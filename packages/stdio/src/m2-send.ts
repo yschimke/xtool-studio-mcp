@@ -19,7 +19,7 @@ import {
   allLines, bed, boxOf, buildGcode, checkGcode, checkSize, describeJob, estimateSeconds, headPosition, overlaps, peakEnergy, previewSvg,
   readCalibration, runUpMm, travel, within, type Calibration, type Operation, type Point
 } from "./m2-job.js";
-import { materialBox, openJob, readJob, saveJob, updateJob, usedAreas, type Material } from "./m2-store.js";
+import { markedArea, materialBox, openJob, readJob, saveJob, updateJob, usedAreas, type Job, type Material } from "./m2-store.js";
 import { toMp4, type VideoChunk } from "./mp4.js";
 
 const actions = {
@@ -466,7 +466,7 @@ export async function loadM2Job(
         state = await laser.state();
       }
       if (state !== "WorkReady") throw new Error(`The laser did not get ready for the job (${state}).`);
-      jobId = await saveJob({ name, material, job, estimatedSeconds, jobsDone, host: target }, options);
+      jobId = await saveJob({ name, material, job, estimatedSeconds, jobsDone, surfaceMm, host: target }, options);
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
       const cancelled = await laser.cancel().then(() => true, () => false);
@@ -485,6 +485,22 @@ export async function loadM2Job(
 
 const isPaused = (state: string) => /pause/i.test(state);
 const isOver = (state: string) => /^(idle|sleep|finish)/i.test(state);
+
+/**
+ * What close-up photos of a finished job need: where it landed, how high the surface is, and whether the head may move.
+ * Whatever takes them must check again just before it moves, as someone may open the lid. This only reads.
+ */
+async function closeUpOf(job: Job, laser: JobConnection) {
+  const { left, top, right, bottom } = markedArea(job);
+  const about = { markedMm: { left, top, right, bottom }, ...(job.surfaceMm === undefined ? {} : { surfaceAboveBaseMm: job.surfaceMm }) };
+  // The head takes a few seconds to go back to its corner.
+  for (let tries = 0; ; tries++) {
+    const problem = await laser.requireReady().then(() => undefined, error => error instanceof Error ? error.message : String(error));
+    if (!problem) return { ready: true, ...about };
+    if (tries === 20 || /lid|asleep/.test(problem)) return { ready: false, why: problem, ...about };
+    await delay(500);
+  }
+}
 
 /** Follow the last loaded job until it finishes, pauses or stops, or `waitSeconds` pass. Only reads. */
 export async function watchM2Job(
@@ -519,7 +535,10 @@ export async function watchM2Job(
         const outcome = counted && done! > latest.jobsDone! ? "finished" : !latest.startedAt ? "unknown" : counted ? "stopped early" : "over";
         const tookSeconds = outcome === "finished" ? await laser.lastJobSeconds() : undefined;
         await updateJob({ ...latest, outcome, endedAt: new Date(now).toISOString(), ...(tookSeconds ? { tookSeconds } : {}) }, options);
-        return { ...about, over: true, outcome, ...(tookSeconds ? { tookSeconds } : {}) };
+        return {
+          ...about, over: true, outcome, ...(tookSeconds ? { tookSeconds } : {}),
+          ...(outcome === "finished" ? { closeUp: await closeUpOf(latest, laser) } : {})
+        };
       }
       const percent = latest?.startedAt ? Math.min(99, Math.round(100 * elapsedSeconds / latest.estimatedSeconds)) : 0;
       report({ percent, state });
