@@ -9,7 +9,7 @@ import svgpath from "svgpath";
 
 export type Point = [x: number, y: number];
 export type Box = { left: number; top: number; right: number; bottom: number };
-export type Settings = { powerPercent: number; speedMmS: number; passes: number };
+export type Settings = { operation: "cut" | "mark";  powerPercent: number; speedMmS: number; passes: number };
 /** What the fitted head's own calibration file says about where its beam lands. */
 export type Calibration = { offsetX: number; offsetY: number; maxDistance: number };
 
@@ -18,6 +18,16 @@ export const bed = { width: 432, height: 339 };
 const focusGap = 5.7;
 /** Fixed distance from the head's position to its beam, before calibration. */
 const headOffsetY = 9.8;
+/** The most energy a mark may use, in joules per millimeter. Cutting 3 mm plywood takes about 2.5. */
+const markLimit = 0.1;
+
+/** Refuse a mark strong enough to risk cutting through, because marks don't need the base plate covered. */
+export function checkSettings({ operation, powerPercent, speedMmS, passes }: Settings): void {
+  if (operation === "mark" && 20 * powerPercent / 100 / speedMmS * passes > markLimit) {
+    throw new Error("Those settings are too strong for a mark. Use less power, more speed, or fewer passes.");
+  }
+}
+
 /** How far a line may stray from the true curve. */
 const tolerance = 0.02;
 const maxPoints = 200_000;
@@ -180,6 +190,7 @@ export function buildGcode(lines: Point[][], settings: Settings, calibration: Ca
   if (!(distance > focusGap && distance <= calibration.maxDistance + 0.5)) {
     throw new Error(`The laser measured ${distance} mm to the surface, which is outside its working range.`);
   }
+  checkSettings(settings);
   const box = boxOf(lines);
   const power = Math.round(settings.powerPercent * 10);
   const out = [

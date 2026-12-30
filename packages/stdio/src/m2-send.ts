@@ -278,12 +278,12 @@ const plans = new Map<string, Plan>();
 const planMinutes = 60;
 
 export async function planM2Job(input: Settings & { svgPath: string; leftMm: number; topMm: number; previewPath: string }) {
-  const { svgPath, previewPath, leftMm, topMm, powerPercent, speedMmS, passes } = input;
+  const { svgPath, previewPath, leftMm, topMm, operation, powerPercent, speedMmS, passes } = input;
   if (!isAbsolute(svgPath) || !/\.svg$/i.test(svgPath)) throw new Error("svgPath must be an absolute path to an .svg file.");
   if (!isAbsolute(previewPath) || !/\.svg$/i.test(previewPath)) throw new Error("previewPath must be an absolute path to a new .svg file.");
   if ((await stat(svgPath)).size > 500_000) throw new Error("The SVG is larger than 500 KB.");
   const lines = placeSvg(await readFile(svgPath, "utf8"), leftMm, topMm);
-  const settings = { powerPercent, speedMmS, passes };
+  const settings = { operation, powerPercent, speedMmS, passes };
   // Check it now against a typical calibration, so a design that doesn't fit is refused before anything moves.
   const typical = { offsetX: 0, offsetY: 0, maxDistance: 31 };
   checkGcode(buildGcode(lines, settings, typical, 25), lines, settings, typical, 25);
@@ -295,11 +295,15 @@ export async function planM2Job(input: Settings & { svgPath: string; leftMm: num
 }
 
 export async function loadM2Job(
-  { host, planId, measureXMm, measureYMm }: { host?: string; planId: string; measureXMm: number; measureYMm: number },
+  { host, planId, measureXMm, measureYMm, basePlateCovered = false }:
+    { host?: string; planId: string; measureXMm: number; measureYMm: number; basePlateCovered?: boolean },
   options: M2Options = {}
 ) {
   const plan = plans.get(planId);
   if (!plan || plan.expires < Date.now()) throw new Error("That plan has expired or doesn't exist. Run m2_plan_job again.");
+  if (plan.settings.operation === "cut" && !basePlateCovered) {
+    throw new Error("A cut needs a laser-safe pad on the base plate. Ask the user to confirm it is there.");
+  }
   return withPairedLaser(host, options, connect, async (laser, target) => {
     await laser.requireReady();
     const calibration = await laser.calibration();

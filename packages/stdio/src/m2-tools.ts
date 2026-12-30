@@ -38,12 +38,13 @@ export function registerM2JobTools(server: McpServer, options: M2Options = {}): 
   if (process.env.XTOOL_M2_JOBS !== "1") return;
 
   server.registerTool("m2_plan_job", {
-    description: "Plan a cut for an xTool M2 with the 20W blue laser from an SVG's outlines, and save a picture of where it lands on the bed. Contacts nothing. It cuts along every line; filled engraving and images aren't supported, so use xTool Studio for those. Place small jobs near a corner or edge of the sheet, not its middle, so the rest stays usable. Show the user the picture, position, power, speed and passes before loading it.",
+    description: "Plan a cut or a light mark for an xTool M2 with the 20W blue laser from an SVG's outlines, and save a picture of where it lands on the bed. Contacts nothing. It follows every line; filled engraving and images aren't supported, so use xTool Studio for those. Place small jobs near a corner or edge of the sheet, not its middle, so the rest stays usable. Show the user the picture, position, power, speed and passes before loading it.",
     inputSchema: {
       svgPath: z.string().describe("Absolute path to an SVG drawn in millimeters."),
       previewPath: z.string().describe("Absolute path for the new preview .svg."),
       leftMm: z.number().min(0).max(432).describe("Distance from the bed's left edge to the design's left edge."),
       topMm: z.number().min(0).max(339).describe("Distance from the bed's back edge to the design's top edge."),
+      operation: z.enum(["cut", "mark"]).describe("mark leaves a shallow line, and refuses settings strong enough to risk cutting through. 20% at 80 mm/s suits plywood."),
       powerPercent: z.number().min(1).max(100),
       speedMmS: z.number().min(2).max(200),
       passes: z.number().int().min(1).max(10).default(1)
@@ -52,13 +53,13 @@ export function registerM2JobTools(server: McpServer, options: M2Options = {}): 
   }, args => run(() => planM2Job(args)));
 
   server.registerTool("m2_load_job", {
-    description: "Load a planned cut onto a paired xTool M2. This MOVES the laser head to measure the material's height, with the beam off, then leaves the job waiting. It never starts the job: someone standing at the laser starts it with its button. Call only after the user has approved this exact plan, and has confirmed that the base plate is covered and the material is in place. Never infer those confirmations.",
+    description: "Load a planned job onto a paired xTool M2. This MOVES the laser head to measure the material's height, with the beam off, then leaves the job waiting. It never starts the job: someone standing at the laser starts it with its button. Call only after the user has approved this exact plan, and has confirmed that the material is in place and, for a cut, that the base plate is covered. Never infer those confirmations.",
     inputSchema: {
       host,
       planId: z.string().uuid(),
       measureXMm: z.number().min(0).max(432).describe("Where to measure, from the bed's left edge. Must be solid material, not a hole or a fixture."),
       measureYMm: z.number().min(0).max(339).describe("Where to measure, from the bed's back edge."),
-      basePlateCovered: z.literal(true).describe("The user confirmed that a laser-safe pad covers the base plate under the whole cut."),
+      basePlateCovered: z.boolean().default(false).describe("Required for a cut: the user confirmed that a laser-safe pad covers the base plate under all of it."),
       userApprovedPlan: z.literal(true).describe("The user saw this plan's position and settings and said to load it.")
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }

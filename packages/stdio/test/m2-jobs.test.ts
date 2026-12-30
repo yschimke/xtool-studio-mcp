@@ -13,7 +13,7 @@ import { boxOf, buildGcode, checkGcode, placeSvg, type Point } from "../src/m2-j
 import { cancelM2Job, loadM2Job, planM2Job } from "../src/m2-send.js";
 
 const calibration = { offsetX: 0.365405, offsetY: 0.819409, maxDistance: 31.1965 };
-const settings = { powerPercent: 100, speedMmS: 8, passes: 1 };
+const settings = { operation: "cut" as const, powerPercent: 100, speedMmS: 8, passes: 1 };
 const svg = (body: string) => `<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="50mm" viewBox="0 0 50 50">${body}</svg>`;
 const plate = svg('<rect x="5" y="5" width="30" height="20" rx="3"/><circle cx="20" cy="15" r="4"/>');
 
@@ -167,7 +167,7 @@ async function fakeM2(faults: Faults = {}) {
 }
 
 const plan = () => planM2Job({ svgPath: join(dir, "plate.svg"), previewPath: join(dir, `preview-${++planned}.svg`), leftMm: 10, topMm: 20, ...settings });
-const spot = { measureXMm: 30, measureYMm: 35 };
+const spot = { measureXMm: 30, measureYMm: 35, basePlateCovered: true };
 
 test("measures, loads the job, and leaves it waiting for the button", async () => {
   const m2 = await fakeM2();
@@ -243,4 +243,21 @@ test("cancels when loading fails, and warns when it can't", async () => {
 test("a design that doesn't fit is refused before anything is contacted", async () => {
   await assert.rejects(planM2Job({ svgPath: join(dir, "plate.svg"), previewPath: join(dir, "far.svg"), leftMm: 420, topMm: 20, ...settings }), /past where the beam/);
   await assert.rejects(readFile(join(dir, "far.svg")), /ENOENT/);
+});
+
+test("a mark can't be strong enough to cut, and only a cut needs the base plate covered", async () => {
+  const mark = { operation: "mark" as const, powerPercent: 20, speedMmS: 80, passes: 1 };
+  const place = { svgPath: join(dir, "plate.svg"), leftMm: 10, topMm: 20 };
+  await assert.rejects(planM2Job({ ...place, ...settings, operation: "mark", previewPath: join(dir, "strong.svg") }), /too strong for a mark/);
+  const m2 = await fakeM2();
+  try {
+    const uncovered = { measureXMm: 30, measureYMm: 35 };
+    await assert.rejects(loadM2Job({ planId: (await plan()).planId, ...uncovered }, m2.options), /needs a laser-safe pad/);
+    assert.equal(m2.requests.length, 0);
+    const { planId } = await planM2Job({ ...place, ...mark, previewPath: join(dir, "mark.svg") });
+    assert.equal((await loadM2Job({ planId, ...uncovered }, m2.options)).loaded, true);
+    assert.deepEqual([...new Set(m2.laser.file.toString().match(/S\d+F\d+/g))], ["S200F4800"]);
+  } finally {
+    await m2.stop();
+  }
 });
