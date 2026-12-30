@@ -498,10 +498,6 @@ export async function loadM2Job(
 const isPaused = (state: string) => /pause/i.test(state);
 const isOver = (state: string) => /^(idle|sleep|finish)/i.test(state);
 
-/**
- * What close-up photos of a finished job need: where it landed, how high the surface is, and whether the head may move.
- * Whatever takes them must check again just before it moves, as someone may open the lid. This only reads.
- */
 /** Where the close-up camera's view is centred, from the head's position, and how much of the bed it sees. Measured on an M2. */
 const closeUpView = { fromHead: { x: 73, y: 10 }, x: 114, y: 152 };
 const closeUpOverlap = 20;
