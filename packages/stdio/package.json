@@ -18,7 +18,7 @@
     "stdio"
   ],
   "scripts": {
-    "test": "tsx --test test/projects.test.ts test/helper.test.ts",
+    "test": "tsx --test",
     "build": "tsup",
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit"
