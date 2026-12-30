@@ -327,7 +327,7 @@ test("counts the energy of straight, shared and retraced lines", () => {
 });
 
 test("leaves out invisible shapes and refuses part-transparent ones", () => {
-  const shapes = readSvg(svg('<g opacity="0"><path d="M0 0h5"/></g><g display="none"><path display="inline" d="M0 0h5"/></g><path style="opacity:0" d="M0 0h5"/><path fill="none" d="M0 0h5"/>' +
+  const shapes = readSvg(svg('<g opacity="0"><path d="M0 0h5"/></g><g display="none"><path display="inline" d="M0 0h5"/></g><path style="opacity:0" d="M0 0h5"/><path fill="none" stroke="red" stroke-width="0" d="M0 0h5"/><path fill="none" d="M0 0h5"/>' +
     '<path opacity="1" fill-opacity="0" stroke="red" d="M0 0h5v5z"/>'));
   assert.deepEqual(shapes.map(({ fill, stroke }) => [fill, stroke]), [[undefined, "#ff0000"]]);
   for (const bad of ['<path opacity="0.5" d="M0 0h1"/>', '<path style="fill-opacity:50%" d="M0 0h1"/>']) assert.throws(() => readSvg(svg(bad)), /part-transparent/);
@@ -351,7 +351,7 @@ test("reads transforms, inherited colors and scaled pages, and refuses what it c
     <path style="fill:black;fill-rule:evenodd" d="M0 0h10v10z"/><circle r="3" display="none"/></svg>`);
   assert.equal(rest.length, 0);
   assert.deepEqual(boxOf(a!.lines), { left: 15, top: 5, right: 25, bottom: 15 });
-  assert.deepEqual([a!.fill, a!.stroke, a!.strokeWidth], [undefined, "#ff0000", 2]);
+  assert.deepEqual([a!.fill, a!.stroke, a!.pen.width], [undefined, "#ff0000", 2]);
   assert.deepEqual([b!.fill, b!.stroke, b!.evenOdd], ["#000000", undefined, true]);
   for (const bad of ['<text x="1">hi</text>', '<use href="#a"/>', '<path clip-path="url(#a)" d="M0 0h1"/>', '<style>path{fill:red}</style>', '<image href="x"/>', '<g>']) {
     assert.throws(() => readSvg(svg(bad)), Error, bad);
@@ -372,6 +372,30 @@ test("engraves scaled strokes at their real width, and refuses stretched ones", 
     await assert.rejects(engrave(uneven), /stretched or skewed/);
     await engrave(uneven, "score");
   }
+});
+
+test("draws stroke corners and ends as the SVG says", async () => {
+  const size = async (style: string, d = "M10 10L20 10L20 20") => {
+    const path = join(dir, `corner-${++planned}.svg`);
+    await writeFile(path, svg(`<path fill="none" stroke="black" stroke-width="4" ${style} d="${d}"/>`));
+    const { lines } = (await readLayers([{ kind: "engrave", svgPath: path, ...light }])).job[0]!;
+    const top = Math.max(...lines.filter(([a]) => Math.abs(a![1] - 8.05) < 0.001).flat().map(([x]) => x));
+    return [boxOf(lines).left, top, boxOf(lines).bottom].map(n => Number(n.toFixed(1)));
+  };
+  assert.deepEqual(await size(""), [10, 22, 20]);
+  assert.deepEqual(await size('stroke-linejoin="bevel"'), [10, 20.1, 20]);
+  assert.deepEqual(await size('stroke-miterlimit="1"'), [10, 20.1, 20]);
+  assert.deepEqual(await size('stroke-linecap="square"'), [8, 22, 22]);
+  const [left, corner, bottom] = await size('stroke-linejoin="round" stroke-linecap="round"');
+  assert.ok(left === 8 && bottom! >= 21.9 && corner! > 20.2 && corner! < 20.6);
+  assert.deepEqual((await size("", "M10 10h10v10h-10z")).slice(0, 2), [8, 22]);
+  await assert.rejects(size('stroke-linejoin="arcs"'), /stroke style/);
+});
+
+test("refuses designs far too large to fill, without trying", () => {
+  const square = (size: number): Point[] => [[0, 0], [size, 0], [size, size], [0, size]];
+  assert.throws(() => fillRows([{ lines: [square(1e9)], evenOdd: false }], 0.05), /larger than the laser's bed/);
+  assert.throws(() => fillRows([{ lines: Array.from({ length: 2000 }, () => square(300)), evenOdd: false }], 0.05), /too detailed/);
 });
 
 test("fills areas once, leaves holes, and alternates direction", () => {
@@ -472,6 +496,21 @@ test("tells a stopped job from a finished one", async () => {
     m2.laser.state = "Idle";
     const result = await watchM2Job({ waitSeconds: 5 }, m2.options);
     assert.equal("outcome" in result && result.outcome, "stopped early");
+  } finally {
+    await m2.stop();
+  }
+});
+
+test("doesn't claim a job never ran when it only wasn't seen running", async () => {
+  const m2 = await fakeM2();
+  try {
+    const sheet = { ...material, sheet: "ply 2" };
+    const { planId } = await planM2Job({ ...place(), material: sheet, layers: [{ kind: "cut", svgPath: join(dir, "plate.svg"), ...settings }] }, m2.options);
+    await loadM2Job({ planId, ...spot }, m2.options);
+    m2.laser.state = "Idle";
+    const result = await watchM2Job({ waitSeconds: 0 }, m2.options);
+    assert.equal("outcome" in result && result.outcome, "unknown");
+    assert.equal((await findSpot({ material: sheet, widthMm: 30, heightMm: 20, marginMm: 3, corner: "top-left", avoid: [] }, m2.options)).areasAvoided, 1);
   } finally {
     await m2.stop();
   }

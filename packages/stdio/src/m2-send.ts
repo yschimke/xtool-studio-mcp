@@ -500,8 +500,8 @@ export async function watchM2Job(
           done = await laser.jobsDone();
         }
         const counted = done !== undefined && latest.jobsDone !== undefined;
-        const outcome = counted ? done! > latest.jobsDone! ? "finished" : latest.startedAt ? "stopped early" : "never started"
-          : latest.startedAt ? "over" : "unknown";
+        // A job can start and be stopped at the laser between two looks, so never seeing it run doesn't prove it didn't.
+        const outcome = counted && done! > latest.jobsDone! ? "finished" : !latest.startedAt ? "unknown" : counted ? "stopped early" : "over";
         const tookSeconds = outcome === "finished" ? await laser.lastJobSeconds() : undefined;
         await updateJob({ ...latest, outcome, endedAt: new Date(now).toISOString(), ...(tookSeconds ? { tookSeconds } : {}) }, options);
         return { ...about, over: true, outcome, ...(tookSeconds ? { tookSeconds } : {}) };

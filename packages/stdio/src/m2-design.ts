@@ -5,7 +5,7 @@ import jpeg from "jpeg-js";
 import opentype from "opentype.js";
 import { PNG } from "pngjs";
 import svgpath from "svgpath";
-import { boxOf, flatten, isClosed, order, shift, type Box, type Kind, type Operation, type Point, type Settings } from "./m2-job.js";
+import { bed, boxOf, flatten, isClosed, order, shift, type Box, type Kind, type Operation, type Point, type Settings } from "./m2-job.js";
 
 export type Layer = Settings & {
   kind: Kind;
@@ -26,7 +26,8 @@ export type Layer = Settings & {
 
 /** An outline to fill. Holes are whatever `evenOdd` or the direction of its lines says they are. */
 type Area = { lines: Point[][]; evenOdd: boolean };
-type Shape = { lines: Point[][]; fill?: string; stroke?: string; strokeWidth: number; unevenStroke?: boolean; evenOdd: boolean };
+type Stroke = { width: number; join: string; cap: string; miterLimit: number };
+type Shape = { lines: Point[][]; fill?: string; stroke?: string; pen: Stroke; unevenStroke?: boolean; evenOdd: boolean };
 
 const named: Record<string, string> = { black: "#000000", white: "#ffffff", red: "#ff0000", lime: "#00ff00", green: "#008000", blue: "#0000ff" };
 
@@ -68,7 +69,7 @@ function pathOf(tag: string, a: Record<string, string>): string {
 
 const ignored = new Set(["title", "desc", "metadata", "defs", "sodipodi:namedview"]);
 const drawn = new Set(["path", "line", "polyline", "polygon", "circle", "ellipse", "rect"]);
-const inherited = ["fill", "stroke", "stroke-width", "fill-rule", "visibility", "fill-opacity", "stroke-opacity"];
+const inherited = ["fill", "stroke", "stroke-width", "fill-rule", "visibility", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "fill-opacity", "stroke-opacity"];
 
 /** Every visible shape in an SVG, in millimeters. Refuses anything it would draw wrongly. */
 export function readSvg(svg: string): Shape[] {
@@ -131,11 +132,18 @@ export function readSvg(svg: string): Shape[] {
     // Stretched or skewed drawings have strokes that are thicker in some directions than others.
     const unevenStroke = Math.abs(Math.hypot(ux, uy) / Math.hypot(vx, vy) - 1) > 0.001 || Math.abs(ux * vx + uy * vy) > 0.001 * Math.hypot(ux, uy) * Math.hypot(vx, vy);
     const area = Math.abs(ux * vy - uy * vx);
+    const { style } = level;
+    const pen = {
+      width: number(style["stroke-width"], 1) * Math.sqrt(area), join: style["stroke-linejoin"] ?? "miter", cap: style["stroke-linecap"] ?? "butt",
+      miterLimit: number(style["stroke-miterlimit"], 4)
+    };
+    if (!["miter", "round", "bevel"].includes(pen.join) || !["butt", "round", "square"].includes(pen.cap)) {
+      throw new Error(`The SVG has a stroke style this can't draw (${pen.join} joins, ${pen.cap} ends). Convert the stroke to a filled path first.`);
+    }
     shapes.push({
-      lines: flatten(path),
-      fill: visible("fill-opacity", level.style["fill-opacity"]) ? normalizeColor(level.style.fill) : undefined,
-      stroke: visible("stroke-opacity", level.style["stroke-opacity"]) ? normalizeColor(level.style.stroke) : undefined,
-      strokeWidth: number(level.style["stroke-width"], 1) * Math.sqrt(area), unevenStroke, evenOdd: level.style["fill-rule"] === "evenodd"
+      lines: flatten(path), pen, unevenStroke, evenOdd: style["fill-rule"] === "evenodd",
+      fill: visible("fill-opacity", style["fill-opacity"]) ? normalizeColor(style.fill) : undefined,
+      stroke: visible("stroke-opacity", style["stroke-opacity"]) && pen.width > 0 ? normalizeColor(style.stroke) : undefined
     });
   }
   if (scale === undefined) throw new Error("This isn't an SVG drawing.");
@@ -143,26 +151,56 @@ export function readSvg(svg: string): Shape[] {
   return shapes.filter(({ fill, stroke }) => fill || stroke);
 }
 
-/** The area a stroke covers: a strip along each piece, with round joins. */
-function strokeAreas(lines: Point[][], width: number): Area[] {
+/** The area a stroke covers: a strip along each piece, plus its joins and ends. */
+function strokeAreas(lines: Point[][], { width, join, cap, miterLimit }: Stroke): Area[] {
   const r = width / 2;
-  return lines.flatMap(line => line.flatMap((a, i): Area[] => {
-    const areas: Area[] = [];
-    const b = line[i + 1];
-    if (b) {
-      const size = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
-      const [nx, ny] = [-(b[1] - a[1]) / size * r, (b[0] - a[0]) / size * r];
-      areas.push({ evenOdd: false, lines: [[[a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny], [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny]]] });
+  const areas: Area[] = [];
+  const add = (...points: Point[]) => areas.push({ evenOdd: false, lines: [points] });
+  const dot = ([x, y]: Point) => add(...Array.from({ length: 32 }, (_, k): Point => [x + r * Math.cos(k * Math.PI / 16), y + r * Math.sin(k * Math.PI / 16)]));
+  for (const line of lines) {
+    const points = line.filter((p, i) => !i || Math.hypot(p[0] - line[i - 1]![0], p[1] - line[i - 1]![1]) > 1e-6);
+    const pieces = points.slice(1).map((b, i) => {
+      const a = points[i]!;
+      const size = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      return { a, b, dx: (b[0] - a[0]) / size * r, dy: (b[1] - a[1]) / size * r };
+    });
+    if (!pieces.length) continue;
+    const closed = isClosed(line);
+    pieces.forEach(({ a, b, dx, dy }, i) => {
+      add([a[0] - dy, a[1] + dx], [b[0] - dy, b[1] + dx], [b[0] + dy, b[1] - dx], [a[0] + dy, a[1] - dx]);
+      const next = pieces[i + 1] ?? (closed ? pieces[0] : undefined);
+      if (!next) return;
+      if (join === "round") return dot(b);
+      // The gap is on the outside of the turn.
+      const side = dx * next.dy - dy * next.dx > 0 ? 1 : -1;
+      const [n1, n2]: Point[] = [[dy * side, -dx * side], [next.dy * side, -next.dx * side]];
+      const cos = (n1![0] * n2![0] + n1![1] * n2![1]) / (r * r);
+      const corner: Point[] = [b, [b[0] + n1![0], b[1] + n1![1]]];
+      if (join === "miter" && cos > -0.9999 && Math.sqrt(2 / (1 + cos)) <= miterLimit) {
+        corner.push([b[0] + (n1![0] + n2![0]) / (1 + cos), b[1] + (n1![1] + n2![1]) / (1 + cos)]);
+      }
+      add(...corner, [b[0] + n2![0], b[1] + n2![1]]);
+    });
+    if (closed || cap === "butt") continue;
+    const [first, last] = [pieces[0]!, pieces[pieces.length - 1]!];
+    for (const [p, dx, dy] of [[first.a, -first.dx, -first.dy], [last.b, last.dx, last.dy]] as [Point, number, number][]) {
+      if (cap === "round") dot(p);
+      else add([p[0] - dy, p[1] + dx], [p[0] - dy + dx, p[1] + dx + dy], [p[0] + dy + dx, p[1] - dx + dy], [p[0] + dy, p[1] - dx]);
     }
-    if ((i > 0 && b) || (i === 0 && isClosed(line))) {
-      areas.push({ evenOdd: false, lines: [Array.from({ length: 16 }, (_, k): Point => [a[0] + r * Math.cos(k * Math.PI / 8), a[1] + r * Math.sin(k * Math.PI / 8)])] });
-    }
-    return areas;
-  }));
+  }
+  return areas;
 }
+
+/** Limits the work a small file can ask for. A real design needs far fewer. */
+const maxCrossings = 5_000_000;
 
 /** Horizontal rows that fill every area, once each however much the areas overlap. */
 export function fillRows(areas: Area[], spacing: number): Point[][] {
+  const outlines = areas.flatMap(({ lines }) => lines);
+  if (!outlines.length) return [];
+  const { left, top, right, bottom } = boxOf(outlines);
+  if (!(right - left <= bed.width && bottom - top <= bed.height)) throw new Error("The design is larger than the laser's bed. Make it smaller.");
+  let crossed = 0;
   const rows = new Map<number, [number, number][]>();
   for (const { lines, evenOdd } of areas) {
     const crossings = new Map<number, [x: number, direction: number][]>();
@@ -173,7 +211,9 @@ export function fillRows(areas: Area[], spacing: number): Point[][] {
       for (let row = Math.ceil(low[1] / spacing - 0.5); (row + 0.5) * spacing < high[1]; row++) {
         const y = (row + 0.5) * spacing;
         const x = low[0] + (high[0] - low[0]) * (y - low[1]) / (high[1] - low[1]);
-        crossings.set(row, [...crossings.get(row) ?? [], [x, a[1] < b[1] ? 1 : -1]]);
+        if (++crossed > maxCrossings) throw new Error("The design is too detailed to engrave this way.");
+        const found = crossings.get(row);
+        if (found) found.push([x, a[1] < b[1] ? 1 : -1]); else crossings.set(row, [[x, a[1] < b[1] ? 1 : -1]]);
       }
     });
     for (const [row, found] of crossings) {
@@ -273,7 +313,7 @@ async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promis
     const lines = flatten(font.getPath(layer.text, 0, 0, layer.heightMm).toPathData(4));
     if (!lines.length) throw new Error("The text is empty.");
     const box = boxOf(lines);
-    shapes = [{ lines: at(shift(lines, -box.left, -box.top)), fill: "#000000", strokeWidth: 0, evenOdd: false }];
+    shapes = [{ lines: at(shift(lines, -box.left, -box.top)), fill: "#000000", pen: { width: 0, join: "round", cap: "round", miterLimit: 4 }, evenOdd: false }];
   } else {
     const all = readSvg((await readLimited(layer.svgPath!, /\.(svg)$/i, 5)).toString("utf8"));
     const color = normalizeColor(layer.color);
@@ -292,8 +332,8 @@ async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promis
   if (shapes.some(({ stroke, unevenStroke }) => stroke && unevenStroke)) {
     throw new Error("The SVG has a stroke that was stretched or skewed, so its thickness varies. Convert the stroke to a filled path first.");
   }
-  const areas = shapes.flatMap(({ lines, fill, stroke, strokeWidth, evenOdd }): Area[] => [
-    ...(fill ? [{ lines, evenOdd }] : []), ...(stroke ? strokeAreas(lines, Math.max(strokeWidth, spacing)) : [])
+  const areas = shapes.flatMap(({ lines, fill, stroke, pen, evenOdd }): Area[] => [
+    ...(fill ? [{ lines, evenOdd }] : []), ...(stroke ? strokeAreas(lines, { ...pen, width: Math.max(pen.width, spacing) }) : [])
   ]);
   const lines = fillRows(areas, spacing);
   if (!lines.length) throw new Error("A step has nothing to engrave. Only filled shapes and strokes can be engraved.");
