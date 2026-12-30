@@ -38,6 +38,8 @@ export function normalizeColor(value: string | undefined): string | undefined {
   if (/^#[\da-f]{3}$/.test(color)) return `#${[...color.slice(1)].map(c => c + c).join("")}`;
   const rgb = color.match(/^rgb\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)\s*\)$/);
   if (rgb) return `#${rgb.slice(1).map(n => Number(n).toString(16).padStart(2, "0")).join("")}`;
+  // Patterns, gradients and see-through colors don't cover the whole shape, so treating them as solid would burn too much.
+  if (!/^#[\da-f]{6}$|^[a-z]+$/.test(color) || color === "currentcolor") throw new Error(`"${value}" isn't a plain solid color. Use one like #ff0000.`);
   return color;
 }
 
@@ -87,7 +89,10 @@ export function readSvg(svg: string): Shape[] {
     }
     const a: Record<string, string> = {};
     for (const m of body!.matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) a[m[1]!] = m[2] ?? m[3]!;
-    for (const m of (a.style ?? "").matchAll(/([\w-]+)\s*:\s*([^;]+)/g)) a[m[1]!] = m[2]!.trim();
+    for (const m of (a.style ?? "").matchAll(/([\w-]+)\s*:\s*([^;]+)/g)) {
+      if (m[1] === "transform") throw new Error("The SVG has a transform inside a style, which this can't read. Flatten it first.");
+      a[m[1]!] = m[2]!.replace(/!\s*important/i, "").trim();
+    }
     const level: Level = {
       tag: tag!, style: { ...parent.style }, transforms: [...parent.transforms], skip: parent.skip || ignored.has(tag!)
     };
@@ -101,10 +106,14 @@ export function readSvg(svg: string): Shape[] {
     if (a.display === "none" || (a.opacity !== undefined && !visible("opacity", a.opacity))) level.skip = true;
     if (!single) stack.push(level);
     if (level.skip) continue;
-    for (const name of ["clip-path", "mask", "filter", "class", "stroke-dasharray", "vector-effect"]) {
+    for (const name of ["clip-path", "mask", "filter", "class", "stroke-dasharray", "vector-effect", "marker", "marker-start", "marker-mid", "marker-end"]) {
       if (a[name] && a[name] !== "none") throw new Error(`The SVG uses ${name}, which this can't follow. Flatten it to plain paths first.`);
     }
+    if (a.transform && !/^(?:[\s,]*(?:matrix|translate|scale|rotate|skewX|skewY)\s*\((?:[\s,]*[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)+\s*\))*\s*$/i.test(a.transform)) {
+      throw new Error(`The SVG has a transform this can't read: ${a.transform.slice(0, 80)}`);
+    }
     if (tag === "svg") {
+      if (a.transform) throw new Error("The SVG has a transform on its outermost element. Move it to a group inside.");
       if (scale !== undefined) throw new Error("The SVG has another SVG inside it. Flatten it first.");
       const [width, height] = [a.width, a.height].map(size => Number(size?.match(/^\s*([\d.]+)\s*mm\s*$/)?.[1]));
       const box = a.viewBox?.trim().split(/[\s,]+/).map(Number) ?? [0, 0, width, height];

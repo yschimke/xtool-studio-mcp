@@ -117,6 +117,9 @@ function contains(line: Point[], [x, y]: Point): boolean {
 
 /** Cut holes before the outline around them, so nothing moves before its holes are done. */
 export function order(lines: Point[][]): Point[][] {
+  if (lines.length > 2000 || lines.reduce((sum, line) => sum + line.length, 0) > 200_000) {
+    throw new Error("The design has too many lines to cut or score this way. Simplify it.");
+  }
   const left = lines.map(line => ({
     line, depth: lines.filter(other => other !== line && isClosed(other) && contains(other, line[0]!)).length
   }));

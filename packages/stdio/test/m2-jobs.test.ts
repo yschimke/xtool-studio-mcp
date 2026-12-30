@@ -353,10 +353,15 @@ test("reads transforms, inherited colors and scaled pages, and refuses what it c
   assert.deepEqual(boxOf(a!.lines), { left: 15, top: 5, right: 25, bottom: 15 });
   assert.deepEqual([a!.fill, a!.stroke, a!.pen.width], [undefined, "#ff0000", 2]);
   assert.deepEqual([b!.fill, b!.stroke, b!.evenOdd], ["#000000", undefined, true]);
-  for (const bad of ['<text x="1">hi</text>', '<use href="#a"/>', '<path clip-path="url(#a)" d="M0 0h1"/>', '<style>path{fill:red}</style>', '<image href="x"/>', '<g>']) {
+  for (const bad of ['<text x="1">hi</text>', '<use href="#a"/>', '<path clip-path="url(#a)" d="M0 0h1"/>', '<style>path{fill:red}</style>', '<image href="x"/>', '<g>',
+    '<path fill="url(#p)" d="M0 0h1"/>', '<path stroke="rgba(0,0,0,.1)" d="M0 0h1"/>', '<path fill="#ff000080" d="M0 0h1"/>', '<path marker-end="url(#a)" d="M0 0h1"/>',
+    '<path transform="scale(2" d="M0 0h1"/>', '<path style="transform:scale(2)" d="M0 0h1"/>']) {
     assert.throws(() => readSvg(svg(bad)), Error, bad);
   }
   assert.throws(() => readSvg('<svg width="10" height="10"/>'), /in mm/);
+  assert.throws(() => readSvg('<svg width="10mm" height="10mm" transform="scale(2)"/>'), /outermost/);
+  assert.equal(readSvg(svg('<path style="display:none !important" d="M0 0h1"/>')).length, 0);
+  assert.throws(() => order(Array.from({ length: 2001 }, (_, i): Point[] => [[i, 0], [i, 1]])), /too many lines/);
 });
 
 test("engraves scaled strokes at their real width, and refuses stretched ones", async () => {
