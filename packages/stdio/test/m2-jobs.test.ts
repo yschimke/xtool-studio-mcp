@@ -327,7 +327,7 @@ test("counts the energy of straight, shared and retraced lines", () => {
 });
 
 test("leaves out invisible shapes and refuses part-transparent ones", () => {
-  const shapes = readSvg(svg('<g opacity="0"><path d="M0 0h5"/></g><path style="opacity:0" d="M0 0h5"/><path fill="none" d="M0 0h5"/>' +
+  const shapes = readSvg(svg('<g opacity="0"><path d="M0 0h5"/></g><g display="none"><path display="inline" d="M0 0h5"/></g><path style="opacity:0" d="M0 0h5"/><path fill="none" d="M0 0h5"/>' +
     '<path opacity="1" fill-opacity="0" stroke="red" d="M0 0h5v5z"/>'));
   assert.deepEqual(shapes.map(({ fill, stroke }) => [fill, stroke]), [[undefined, "#ff0000"]]);
   for (const bad of ['<path opacity="0.5" d="M0 0h1"/>', '<path style="fill-opacity:50%" d="M0 0h1"/>']) assert.throws(() => readSvg(svg(bad)), /part-transparent/);
@@ -357,6 +357,21 @@ test("reads transforms, inherited colors and scaled pages, and refuses what it c
     assert.throws(() => readSvg(svg(bad)), Error, bad);
   }
   assert.throws(() => readSvg('<svg width="10" height="10"/>'), /in mm/);
+});
+
+test("engraves scaled strokes at their real width, and refuses stretched ones", async () => {
+  const engrave = async (transform: string, kind: "engrave" | "score" = "engrave") => {
+    const path = join(dir, `stroke-${++planned}.svg`);
+    await writeFile(path, svg(`<path transform="${transform}" fill="none" stroke="black" stroke-width="1" d="M2 5h10"/>`));
+    return boxOf(allLines((await readLayers([{ kind, svgPath: path, ...light }])).job));
+  };
+  const { top, bottom } = await engrave("rotate(90 7 7) scale(2)");
+  const { left, right } = await engrave("translate(5 0) scale(2)");
+  assert.ok(Math.abs(bottom - top - 20) < 0.15 && Math.abs(right - left - 20) < 0.01);
+  for (const uneven of ["scale(2 1)", "skewX(20)"]) {
+    await assert.rejects(engrave(uneven), /stretched or skewed/);
+    await engrave(uneven, "score");
+  }
 });
 
 test("fills areas once, leaves holes, and alternates direction", () => {
