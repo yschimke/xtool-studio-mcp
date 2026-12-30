@@ -1,38 +1,40 @@
 /**
- * Turns SVG outlines into a job for an xTool M2 with the 20W blue laser. Nothing here talks to the laser.
+ * Turns lines on the bed into a job for an xTool M2 with the 20W blue laser. Nothing here talks to the laser.
  *
- * Only cuts along lines are supported, because that is the only kind of 20W job whose format has been seen on a real M2.
- * Filled engraving, images, the 10W and 40W heads, the rotary tool and the riser all use other settings.
+ * Every command comes from a real 20W cut. Engraving reuses them: closely spaced lines, with the beam off (S0) while the
+ * head gets up to speed. xTool Studio may engrave differently, and engraving this way hasn't been tried on a real M2.
+ * The 10W and 40W heads, the rotary tool and the riser use other settings and aren't supported.
  */
-import { shapeToPathD, svgToDesign, type Shape } from "@xtool-mcp/core";
 import svgpath from "svgpath";
 
 export type Point = [x: number, y: number];
 export type Box = { left: number; top: number; right: number; bottom: number };
-export type Settings = { operation: "cut" | "mark";  powerPercent: number; speedMmS: number; passes: number };
+export type Settings = { powerPercent: number; speedMmS: number; passes: number };
+export type Kind = "engrave" | "score" | "cut";
+/** One step of a job. The beam is on along each of `lines`. `rows` marks engraving, whose lines are horizontal rows. */
+export type Operation = { kind: Kind; lines: Point[][]; rows?: boolean; settings: Settings };
 /** What the fitted head's own calibration file says about where its beam lands. */
 export type Calibration = { offsetX: number; offsetY: number; maxDistance: number };
 
 export const bed = { width: 432, height: 339 };
+/** How far the head travels. */
+export const travel = { x: 426, y: 320 };
+/** Where the beam can always land, whatever the head's calibration. */
+export const reach: Box = { left: 6, top: 16, right: 420, bottom: 323 };
+const laserWatts = 20;
 /** Distance between the focus sensor's reading and the height the head works at. */
 const focusGap = 5.7;
 /** Fixed distance from the head's position to its beam, before calibration. */
 const headOffsetY = 9.8;
-/** The most energy a mark may use, in joules per millimeter. Cutting 3 mm plywood takes about 2.5. */
-const markLimit = 0.1;
-
-/** Refuse a mark strong enough to risk cutting through, because marks don't need the base plate covered. */
-export function checkSettings({ operation, powerPercent, speedMmS, passes }: Settings): void {
-  if (operation === "mark" && 20 * powerPercent / 100 / speedMmS * passes > markLimit) {
-    throw new Error("Those settings are too strong for a mark. Use less power, more speed, or fewer passes.");
-  }
-}
-
 /** How far a line may stray from the true curve. */
 const tolerance = 0.02;
-const maxPoints = 200_000;
+const maxPoints = 400_000;
+/** mm/s², from the cut's `M32 X1000Y1000`, which is read here as its acceleration. */
+const acceleration = 1000;
+/** Speed of travel moves, from the cut's `G0 X0 Y0 U0 F7200`. */
+const travelMmS = 120;
 
-function flatten(d: string): Point[][] {
+export function flatten(d: string): Point[][] {
   const path = svgpath(d);
   const problem = (path as unknown as { err?: string }).err;
   if (problem) throw new Error(`The SVG has a path that can't be read: ${problem}`);
@@ -88,15 +90,6 @@ function flatten(d: string): Point[][] {
   return lines;
 }
 
-function outline(shape: Shape): string {
-  if (shape.kind !== "rect" || !shape.rx) return shapeToPathD(shape);
-  const { x, y, width, height } = shape;
-  const r = Math.min(shape.rx, width / 2, height / 2);
-  const arc = (dx: number, dy: number) => `a ${r} ${r} 0 0 1 ${dx} ${dy}`;
-  return `M ${x + r} ${y} H ${x + width - r} ${arc(r, r)} V ${y + height - r} ${arc(-r, r)} ` +
-    `H ${x + r} ${arc(-r, -r)} V ${y + r} ${arc(r, -r)} Z`;
-}
-
 export function boxOf(lines: Point[][]): Box {
   const box = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
   for (const line of lines) for (const [x, y] of line) {
@@ -108,7 +101,7 @@ export function boxOf(lines: Point[][]): Box {
   return box;
 }
 
-const isClosed = (line: Point[]) => {
+export const isClosed = (line: Point[]) => {
   const [a, b] = [line[0]!, line[line.length - 1]!];
   return line.length > 3 && Math.hypot(a[0] - b[0], a[1] - b[1]) < 0.001;
 };
@@ -123,7 +116,7 @@ function contains(line: Point[], [x, y]: Point): boolean {
 }
 
 /** Cut holes before the outline around them, so nothing moves before its holes are done. */
-function order(lines: Point[][]): Point[][] {
+export function order(lines: Point[][]): Point[][] {
   const left = lines.map(line => ({
     line, depth: lines.filter(other => other !== line && isClosed(other) && contains(other, line[0]!)).length
   }));
@@ -144,22 +137,29 @@ function order(lines: Point[][]): Point[][] {
   return ordered;
 }
 
-/** Read an SVG's outlines and put their top-left corner at `leftMm`, `topMm` on the bed. */
-export function placeSvg(svg: string, leftMm: number, topMm: number): Point[][] {
-  for (const [rect] of svg.matchAll(/<rect\b[^>]*>/gi)) {
-    const [rx, ry] = ["rx", "ry"].map(name => rect.match(new RegExp(`\\s${name}\\s*=\\s*["']([^"']*)`, "i"))?.[1]);
-    if (ry !== undefined && ry !== rx) throw new Error("The SVG has a rectangle whose rx and ry differ. Convert it to a path first.");
-  }
-  const { shapes } = svgToDesign(svg);
-  const lines = shapes.flatMap(shape => flatten(outline(shape)));
-  if (!lines.length) throw new Error("The SVG has no lines to cut.");
-  if (lines.length > 2000 || lines.reduce((sum, line) => sum + line.length, 0) > maxPoints) {
-    throw new Error("The SVG is too detailed to send this way.");
-  }
-  if (lines.some(line => line.some(point => !point.every(Number.isFinite)))) throw new Error("The SVG has an invalid coordinate.");
-  const box = boxOf(lines);
-  return order(lines.map(line => line.map(([x, y]): Point => [x - box.left + leftMm, y - box.top + topMm])));
+export const allLines = (job: Operation[]) => job.flatMap(({ lines }) => lines);
+
+export const shift = (lines: Point[][], dx: number, dy: number) => lines.map(line => line.map(([x, y]): Point => [x + dx, y + dy]));
+
+export function checkSize(job: Operation[]) {
+  const lines = allLines(job);
+  if (!lines.length) throw new Error("The job has nothing to cut or engrave.");
+  const points = job.reduce((sum, { lines, settings }) => sum + settings.passes * lines.reduce((n, line) => n + line.length, 0), 0);
+  if (points > maxPoints) throw new Error("The job is too detailed to send this way. Use wider line spacing, or a smaller or simpler design.");
+  if (lines.some(line => line.some(point => !point.every(Number.isFinite)))) throw new Error("The design has an invalid coordinate.");
 }
+
+const joules = ({ powerPercent, speedMmS, passes }: Settings) => laserWatts * powerPercent / 100 / speedMmS * passes;
+
+/** Energy the hardest-hit spot can get per mm of line, counting steps that overlap. In J/mm: the 3 mm plywood cut was 2.5. */
+export function peakEnergy(job: Operation[]): number {
+  const steps = job.map(({ lines, settings }) => ({ box: boxOf(lines), energy: joules(settings) }));
+  return Math.max(...steps.map(({ box }) => steps.filter(({ box: other }) => overlaps(box, other)).reduce((sum, { energy }) => sum + energy, 0)));
+}
+
+export const overlaps = (a: Box, b: Box) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+export const within = (inner: Box, outer: Box, slack = 0.01) => inner.left >= outer.left - slack && inner.top >= outer.top - slack &&
+  inner.right <= outer.right + slack && inner.bottom <= outer.bottom + slack;
 
 /** Where the head has to be for its beam to land on `point`. */
 export const headPosition = ([x, y]: Point, calibration: Calibration): Point =>
@@ -181,37 +181,71 @@ const setup = [
   'G198 P85 "M9401 D2 V500"', "M9064 B3", 'G198 P70 "M9064 B3"', 'G198 P78 "M9064 B3"', "M9039 C2",
   'G198 P69 "M9039 C2"', 'G198 P76 "M9039 V50"', 'G198 P76 "M9043 H11 I11 J11 K11 L11 M11"'
 ];
-const cutHeader = ["M1001 S2P0A150", "M1002 S0P1A1000", "M32 X1000Y1000"];
+const beamHeader = ["M1001 S2P0A150", "M1002 S0P1A1000", "M32 X1000Y1000"];
 const start = ["G90", "G0 F3000"];
 const headStart = "G0 X0 Y0 U0 F7200";
 const end = ["G1 Z0 F1200 S0", "G1 X0 Y0 U0 F18000"];
 
-export function buildGcode(lines: Point[][], settings: Settings, calibration: Calibration, distance: number): string {
+/** Rows of engraving, joined into sweeps so the head doesn't stop at every gap. */
+function sweeps(lines: Point[][], runUp: number): Point[][][] {
+  const found: Point[][][] = [];
+  for (const line of lines) {
+    const sweep = found[found.length - 1];
+    const last = sweep?.[sweep.length - 1]?.[1];
+    const forward = Math.sign(line[1]![0] - line[0]![0]);
+    if (last && last[1] === line[0]![1] && Math.sign(last[0] - sweep![0]![0]![0]) === forward &&
+        (line[0]![0] - last[0]) * forward >= 0 && Math.abs(line[0]![0] - last[0]) < 2 * runUp + 10) sweep!.push(line);
+    else found.push([line]);
+  }
+  return found;
+}
+
+/** Distance the head needs to reach `speedMmS`. */
+export const runUpMm = (speedMmS: number) => speedMmS ** 2 / (2 * acceleration);
+
+export function buildGcode(job: Operation[], calibration: Calibration, distance: number): string {
   if (!(distance > focusGap && distance <= calibration.maxDistance + 0.5)) {
     throw new Error(`The laser measured ${distance} mm to the surface, which is outside its working range.`);
   }
-  checkSettings(settings);
-  const box = boxOf(lines);
-  const power = Math.round(settings.powerPercent * 10);
+  const box = boxOf(allLines(job));
   const out = [
     ...start, "", "# JS002 HEAD", headStart, '# WorkingInfo={"head":4}', '# WorkingInfo={"proc_mode":[1]}',
     `# WorkingInfo={"thickness":${(calibration.maxDistance - distance).toFixed(1)}}`,
     `# WorkingInfo={"process_bbox":[${[box.left, box.top, box.right, box.bottom].map(round).join(",")}]}`,
-    `# WorkingInfo={"max_power":${round(settings.powerPercent)}}`, `# WorkingInfo={"min_speed":${round(settings.speedMmS)}}`,
-    ...setup, "", "# JS002 VECTOR HEAD", "# motion_start", ...cutHeader, "",
-    `# blockConfig={"powerFactor": ${power / 1000}, "isVector": true} `
+    `# WorkingInfo={"max_power":${round(Math.max(...job.map(({ settings }) => settings.powerPercent)))}}`,
+    `# WorkingInfo={"min_speed":${round(Math.min(...job.map(({ settings }) => settings.speedMmS)))}}`,
+    ...setup, "", "# JS002 VECTOR HEAD", "# motion_start", ...beamHeader
   ];
   let focused = false;
-  for (let pass = 0; pass < settings.passes; pass++) {
-    for (const line of lines) {
-      const [first, ...rest] = line.map(point => {
-        const [x, y] = headPosition(point, calibration);
-        return `X${round(x)}Y${round(y)}`;
-      });
-      out.push(`G0${first}`);
-      if (!focused) out.push(`G0Z${round(distance - focusGap)}`, `G0${first}`);
-      focused = true;
-      rest.forEach((to, i) => out.push(`G1${to}${i ? "" : `S${power}F${round(settings.speedMmS * 60)}`}`));
+  const travelTo = (to: string) => {
+    out.push(`G0${to}`);
+    if (!focused) out.push(`G0Z${round(distance - focusGap)}`, `G0${to}`);
+    focused = true;
+  };
+  for (const { lines, rows, settings } of job) {
+    const power = Math.round(settings.powerPercent * 10);
+    const feed = `F${round(settings.speedMmS * 60)}`;
+    const at = (point: Point) => headPosition(point, calibration);
+    const text = ([x, y]: Point) => `X${round(x)}Y${round(y)}`;
+    out.push("", `# blockConfig={"powerFactor": ${power / 1000}, "isVector": true} `);
+    for (let pass = 0; pass < settings.passes; pass++) {
+      if (!rows) {
+        for (const line of lines) {
+          const [first, ...rest] = line.map(point => text(at(point)));
+          travelTo(first!);
+          rest.forEach((to, i) => out.push(`G1${to}${i ? "" : `S${power}${feed}`}`));
+        }
+        continue;
+      }
+      const runUp = runUpMm(settings.speedMmS);
+      for (const sweep of sweeps(lines, runUp)) {
+        const [from, to] = [at(sweep[0]![0]!), at(sweep[sweep.length - 1]![1]!)];
+        const forward = Math.sign(to[0] - from[0]);
+        const extend = ([x, y]: Point, by: number): Point => [Math.min(travel.x, Math.max(0, x + by * forward)), y];
+        travelTo(text(extend(from, -runUp)));
+        for (const [a, b] of sweep) out.push(`G1${text(at(a!))}S0${feed}`, `G1${text(at(b!))}S${power}${feed}`);
+        out.push(`G1${text(extend(to, runUp))}S0${feed}`);
+      }
     }
   }
   out.push("# JS002 END", ...end, "");
@@ -219,25 +253,33 @@ export function buildGcode(lines: Point[][], settings: Settings, calibration: Ca
 }
 
 /** Re-read a finished job as the laser would, and refuse it if the beam could go anywhere or do anything not asked for. */
-export function checkGcode(gcode: string, lines: Point[][], settings: Settings, calibration: Calibration, distance: number): void {
-  const box = boxOf(lines);
-  const [left, top] = headPosition([box.left, box.top], calibration);
-  const [right, bottom] = headPosition([box.right, box.bottom], calibration);
+export function checkGcode(gcode: string, job: Operation[], calibration: Calibration, distance: number): void {
   const slack = 0.002;
-  if (left < 0 || top < 0 || right > bed.width || bottom > bed.height - headOffsetY) {
-    throw new Error("The design reaches past where the beam can go. Move it further onto the bed.");
-  }
+  const steps = job.map(({ lines, settings }) => {
+    const box = boxOf(lines);
+    const [left, top] = headPosition([box.left, box.top], calibration);
+    const [right, bottom] = headPosition([box.right, box.bottom], calibration);
+    if (left < 0 || top < 0 || right > travel.x || bottom > travel.y) {
+      throw new Error("The design reaches past where the beam can go. Move it further onto the bed.");
+    }
+    return {
+      left, top, right, bottom, power: Math.round(settings.powerPercent * 10), feed: settings.speedMmS * 60,
+      expected: length(lines) * settings.passes, burned: 0
+    };
+  });
   const refuse = (line: string, why: string) => { throw new Error(`The job failed its safety check: ${why} (${line}). Nothing was sent.`); };
-  const fixed = new Set([...start, headStart, ...setup, ...cutHeader, ...end]);
-  let burning = false;
-  let cuts = 0;
+  const fixed = new Set([...start, headStart, ...setup, ...beamHeader, ...end]);
+  let step = -1;
+  let burning: number | undefined;
+  let at: Point | undefined;
   let focus: number | undefined;
   for (const line of gcode.split("\n")) {
     if (!line || line.startsWith("#")) {
       if (/[GM]\d+\s*[XYZSF]/.test(line)) refuse(line, "a command inside a comment");
+      if (line.startsWith("# blockConfig")) { step++; burning = undefined; }
       continue;
     }
-    if (fixed.has(line)) { burning = false; continue; }
+    if (fixed.has(line)) { burning = at = undefined; continue; }
     const height = line.match(/^G0Z([\d.]+)$/);
     if (height) {
       focus = Number(height[1]);
@@ -245,45 +287,92 @@ export function checkGcode(gcode: string, lines: Point[][], settings: Settings, 
       continue;
     }
     const move = line.match(/^G([01])X([\d.]+)Y([\d.]+)(?:S(\d+)F([\d.]+))?$/);
-    if (!move) return refuse(line, "an unexpected command");
-    const [x, y] = [Number(move[2]), Number(move[3])];
-    if (!(x >= left - slack && x <= right + slack && y >= top - slack && y <= bottom + slack)) refuse(line, "a move outside the design");
+    const now = steps[step];
+    if (!move || !now) return refuse(line, "an unexpected command");
+    const to: Point = [Number(move[2]), Number(move[3])];
+    if (!(to[0] >= 0 && to[0] <= travel.x && to[1] >= 0 && to[1] <= travel.y)) refuse(line, "a move off the bed");
     if (move[1] === "0") {
       if (move[4]) refuse(line, "power on a travel move");
-      burning = false;
+      burning = undefined;
+      at = to;
       continue;
     }
-    if (focus === undefined) refuse(line, "a cut before focusing");
+    if (focus === undefined || !at) return refuse(line, "a beam move before focusing");
     if (move[4]) {
-      if (Number(move[4]) !== Math.round(settings.powerPercent * 10)) refuse(line, "wrong power");
-      if (Math.abs(Number(move[5]) - settings.speedMmS * 60) > 0.01) refuse(line, "wrong speed");
-      burning = true;
+      burning = Number(move[4]);
+      if (burning && burning !== now.power) refuse(line, "wrong power");
+      if (Math.abs(Number(move[5]) - now.feed) > 0.01) refuse(line, "wrong speed");
     }
-    if (!burning) refuse(line, "a cut without its power and speed");
-    cuts++;
+    if (burning === undefined) return refuse(line, "a beam move without its power and speed");
+    if (burning) {
+      for (const [x, y] of [at, to]) {
+        if (!(x >= now.left - slack && x <= now.right + slack && y >= now.top - slack && y <= now.bottom + slack)) refuse(line, "burning outside the design");
+      }
+      now.burned += Math.hypot(to[0] - at[0], to[1] - at[1]);
+    }
+    at = to;
   }
-  if (!cuts) throw new Error("The job has nothing to cut.");
+  if (step + 1 !== steps.length) throw new Error("The job failed its safety check: a step is missing or repeated. Nothing was sent.");
+  for (const { burned, expected } of steps) {
+    // Each point is rounded to 0.001 mm, so allow for that and no more.
+    if (!(burned > 0) || Math.abs(burned - expected) > 0.05 + expected * 0.02) {
+      throw new Error("The job failed its safety check: it burns more or less than planned. Nothing was sent.");
+    }
+  }
   if (!gcode.endsWith(`${end.join("\n")}\n`)) throw new Error("The job doesn't end with the beam off.");
+}
+
+/** Seconds a move takes from standstill to standstill. */
+const moveSeconds = (mm: number, speed: number) =>
+  mm < speed ** 2 / acceleration ? 2 * Math.sqrt(mm / acceleration) : mm / speed + speed / acceleration;
+
+/** Roughly how long a job takes. Curves are treated as one move, as the head doesn't stop within them. */
+export function estimateSeconds(gcode: string): number {
+  let at: Point = [0, 0];
+  let speed = travelMmS;
+  let run = 0;
+  let seconds = 5; // focusing, and returning at the end
+  const stop = () => { seconds += moveSeconds(run, speed); run = 0; };
+  for (const line of gcode.split("\n")) {
+    const move = line.match(/^G([01])X([\d.]+)Y([\d.]+)(?:S\d+F([\d.]+))?$/);
+    if (!move) continue;
+    const to: Point = [Number(move[2]), Number(move[3])];
+    const next = move[1] === "0" ? travelMmS : move[4] ? Number(move[4]) / 60 : speed;
+    if (next !== speed || move[1] === "0") stop();
+    speed = next;
+    run += Math.hypot(to[0] - at[0], to[1] - at[1]);
+    at = to;
+  }
+  stop();
+  return Math.ceil(seconds);
 }
 
 const length = (lines: Point[][]) => lines.reduce((sum, line) =>
   sum + line.slice(1).reduce((part, p, i) => part + Math.hypot(p[0] - line[i]![0], p[1] - line[i]![1]), 0), 0);
 
-export function describeJob(lines: Point[][], settings: Settings) {
-  const { left, top, right, bottom } = boxOf(lines);
-  const mm = (value: number) => Number(value.toFixed(1));
-  const cutMm = length(lines) * settings.passes;
+const mm = (value: number) => Number(value.toFixed(1));
+
+export function describeJob(job: Operation[]) {
+  const { left, top, right, bottom } = boxOf(allLines(job));
   return {
     placementMm: { left: mm(left), top: mm(top), right: mm(right), bottom: mm(bottom) },
     sizeMm: { width: mm(right - left), height: mm(bottom - top) },
-    lines: lines.length, cutLengthMm: Math.round(cutMm), atLeastSeconds: Math.ceil(cutMm / settings.speedMmS), ...settings
+    steps: job.map(({ kind, lines, settings }) => ({ kind, ...settings, lines: lines.length, burnLengthMm: Math.round(length(lines) * settings.passes) }))
   };
 }
 
-/** A picture of the bed with the cuts on it, for the user to check before anything is sent. */
-export function previewSvg(lines: Point[][]): string {
-  const d = lines.map(line => `M${line.map(([x, y]) => `${round(x)} ${round(y)}`).join("L")}`).join("");
+const colors: Record<Kind, string> = { engrave: "#333", score: "#06c", cut: "#d00" };
+
+/** A picture of the bed with the job on it, for the user to check before anything is sent. */
+export function previewSvg(job: Operation[], { material, used = [] }: { material?: Box; used?: Box[] } = {}): string {
+  const rect = (box: Box, style: string) => `<rect x="${round(box.left)}" y="${round(box.top)}" width="${round(box.right - box.left)}" height="${round(box.bottom - box.top)}" ${style}/>`;
+  const steps = job.map(({ kind, lines, rows }) => {
+    const d = lines.map(line => `M${line.map(([x, y]) => `${round(x)} ${round(y)}`).join("L")}`).join("");
+    return `<path d="${d}" fill="none" stroke="${colors[kind]}" stroke-width="${rows ? 0.12 : 0.4}"/>`;
+  });
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${bed.width}mm" height="${bed.height}mm" viewBox="0 0 ${bed.width} ${bed.height}">` +
     `<rect width="${bed.width}" height="${bed.height}" fill="#f4f4f4" stroke="#888"/>` +
-    `<path d="${d}" fill="none" stroke="#d00" stroke-width="0.4"/></svg>\n`;
+    (material ? rect(material, 'fill="#ecd9b0" stroke="#963" stroke-width="0.5"') : "") +
+    used.map(box => rect(box, 'fill="#999" fill-opacity="0.4" stroke="#666" stroke-width="0.3" stroke-dasharray="2 1"')).join("") +
+    `${steps.join("")}</svg>\n`;
 }

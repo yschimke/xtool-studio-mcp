@@ -9,19 +9,25 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
 import { encodeFrame, encodePayload, pairM2, splitFrames } from "../src/m2-direct.js";
-import { boxOf, buildGcode, checkGcode, placeSvg, type Point } from "../src/m2-job.js";
+import { fillRows, photoRows, placeJob, readLayers, readSvg, type Layer } from "../src/m2-design.js";
+import { allLines, boxOf, buildGcode, checkGcode, estimateSeconds, order, type Operation, type Point } from "../src/m2-job.js";
 import { readCamera, toPhoto } from "../src/m2-camera.js";
-import { cancelM2Job, filmM2Job, loadM2Job, photoM2, planM2Job } from "../src/m2-send.js";
+import { cancelM2Job, filmM2Job, loadM2Job, pauseM2Job, photoM2, planM2Job, planM2TestGrid, repeatM2Job, watchM2Job } from "../src/m2-send.js";
+import { findSpot, listJobs, listSettings, saveSettings } from "../src/m2-store.js";
 import { toMp4 } from "../src/mp4.js";
 
 const calibration = { offsetX: 0.365405, offsetY: 0.819409, maxDistance: 31.1965 };
-const settings = { operation: "cut" as const, powerPercent: 100, speedMmS: 8, passes: 1 };
+const settings = { powerPercent: 100, speedMmS: 8, passes: 1 };
 const svg = (body: string) => `<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="50mm" viewBox="0 0 50 50">${body}</svg>`;
 const plate = svg('<rect x="5" y="5" width="30" height="20" rx="3"/><circle cx="20" cy="15" r="4"/>');
 
+const cut = (lines: Point[][]): Operation[] => [{ kind: "cut", lines, settings }];
+const placeSvg = (source: string, left: number, top: number) => allLines(placeJob(cut(order(readSvg(source).flatMap(shape => shape.lines))), left, top));
+const material = { name: "plywood", thicknessMm: 3, widthMm: 297, heightMm: 210, leftMm: 5, topMm: 15 };
+
 test("a job has the commands, offsets and focus height a real 20W cut had", () => {
   const line: Point[] = [[179.989405, 154.049409], [190, 160], [179.989405, 154.049409]];
-  const commands = buildGcode([line], settings, calibration, 17.111).split("\n").filter(l => l && !l.startsWith("#"));
+  const commands = buildGcode(cut([line]), calibration, 17.111).split("\n").filter(l => l && !l.startsWith("#"));
   assert.deepEqual(commands, [
     "G90", "G0 F3000", "G0 X0 Y0 U0 F7200", 'G198 P85 "M9401 D2 V500"', "M9064 B3", 'G198 P70 "M9064 B3"',
     'G198 P78 "M9064 B3"', "M9039 C2", 'G198 P69 "M9039 C2"', 'G198 P76 "M9039 V50"', 'G198 P76 "M9043 H11 I11 J11 K11 L11 M11"',
@@ -39,24 +45,26 @@ test("places the design, keeps rounded corners and cuts holes first", () => {
   assert.ok(hole!.right - hole!.left < outside!.right - outside!.left);
   for (const [x, y] of lines[0]!) assert.ok(Math.abs(Math.hypot(x - 25, y - 30) - 4) < 0.03);
   assert.ok(lines[1]!.every(([x, y]) => Math.hypot(x - 10, y - 20) > 1.2), "corner is square");
-  assert.throws(() => placeSvg(svg('<rect width="9" height="9" rx="2" ry="2"/><rect width="9" height="9" ry="2"/>'), 0, 0), /rx and ry/);
 });
 
 test("the safety check refuses a job that was changed", () => {
   const lines = placeSvg(plate, 10, 20);
-  const gcode = buildGcode(lines, settings, calibration, 25);
-  const check = (text: string) => () => checkGcode(text, lines, settings, calibration, 25);
+  const gcode = buildGcode(cut(lines), calibration, 25);
+  const check = (text: string) => () => checkGcode(text, cut(lines), calibration, 25);
   check(gcode)();
   assert.throws(check(gcode.replace(/S1000F480/, "S1000F60")), /wrong speed/);
   assert.throws(check(gcode.replace(/S1000F480/, "S900F480")), /wrong power/);
-  assert.throws(check(gcode.replace(/G1X[\d.]+Y[\d.]+\n/, "G1X200Y200\n")), /outside the design/);
+  assert.throws(check(gcode.replace(/G1X[\d.]+Y[\d.]+\n/, "G1X200Y200\n")), /burning outside the design/);
   assert.throws(check(gcode.replace(/G0Z[\d.]+/, "G0Z30")), /focus height/);
   assert.throws(check(gcode.replace(/(G0X[\d.]+Y[\d.]+)/, "$1S1000F480")), /travel move/);
   assert.throws(check(gcode.replace(/S1000F480/, "")), /without its power/);
   assert.throws(check(gcode.replace("M9064 B3", "M9999 B3")), /unexpected command/);
   assert.throws(check(gcode.replace("# motion_start\n", "# motion_start ")), /inside a comment/);
   assert.throws(check(gcode.replace("G1 Z0 F1200 S0\n", "")), /beam off/);
-  assert.throws(() => checkGcode(gcode, placeSvg(plate, 10, 2), settings, calibration, 25), /past where the beam/);
+  assert.throws(check(gcode.replace(/G0X427?|G0X[\d.]+/, "G0X427")), /off the bed/);
+  const moves = gcode.split("\n").filter(line => /^G[01]X/.test(line)).join("\n");
+  assert.throws(check(gcode.replace("# JS002 END", `${moves}\n# JS002 END`)), /more or less than planned/);
+  assert.throws(() => checkGcode(gcode, cut(placeSvg(plate, 10, 2)), calibration, 25), /past where the beam/);
 });
 
 let dir: string;
@@ -85,7 +93,7 @@ type Faults = { state?: string; lidOpen?: boolean; head?: string; distance?: num
 /** A stand-in for the M2 that moves, measures, takes files and holds jobs the way the real one was seen to. */
 async function fakeM2(faults: Faults = {}) {
   const requests: Request[] = [];
-  const laser = { state: faults.state ?? "Idle", lidOpen: faults.lidOpen ?? false, at: { x: 0, y: 0 }, measuredAt: { x: 0, y: 0 }, file: Buffer.alloc(0), started: false };
+  const laser = { state: faults.state ?? "Idle", count: 7, lidOpen: faults.lidOpen ?? false, at: { x: 0, y: 0 }, measuredAt: { x: 0, y: 0 }, file: Buffer.alloc(0), started: false };
   const calibrationFile = Buffer.from(JSON.stringify({ maxZVDistance: 31.1965, touch_offset_x: 0.365405, touch_offset_y: 0.819409 }));
   const server = createServer(tls);
   const sockets = new WebSocketServer({ server });
@@ -108,6 +116,7 @@ async function fakeM2(faults: Faults = {}) {
       case "/v1/user/ping": return { code: 0 };
       case "/v1/user/parity": return { code: 0, data: { token: "kept", sessionToken: "s" } };
       case "/v1/project/running/status": return { code: 0, data: { state: laser.state, motion_status: false, homing_status: false } };
+      case "/v1/project/process/statistics": return { code: 0, data: { count: String(laser.count), singleTime: 24 } };
       case "/v1/project/peripheral/lid": return { code: 0, data: { state: laser.lidOpen } };
       case "/v1/project/peripheral/pallet": return { code: 0, data: { raiseKit_connected: false } };
       case "/v1/project/laser-head/info": return { code: 0, data: { type: faults.head ?? "LASER_BLUE_20W", sn: "HEAD1" } };
@@ -148,7 +157,7 @@ async function fakeM2(faults: Faults = {}) {
         return { code: 0 };
       case "/v1/project/device/control":
         if (faults.refuseCancel) return { code: 1, message: "no" };
-        if (params.action === "CANCEL") laser.state = "Idle"; else laser.started = true;
+        if (params.action === "CANCEL") laser.state = "Idle"; else if (params.action === "PAUSE") laser.state = "WorkPause"; else laser.started = true;
         return { code: 0 };
       default: return { code: 404, message: "unexpected" };
     }
@@ -187,7 +196,7 @@ async function fakeM2(faults: Faults = {}) {
     });
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  const options = { storePath: join(dir, `store-${(server.address() as AddressInfo).port}.json`), port: (server.address() as AddressInfo).port };
+  const options = { storePath: join(dir, `store-${(server.address() as AddressInfo).port}`, "m2.json"), port: (server.address() as AddressInfo).port };
   await pairM2({ host: "127.0.0.1", waitSeconds: 10 }, options);
   requests.length = 0;
   return {
@@ -196,7 +205,8 @@ async function fakeM2(faults: Faults = {}) {
   };
 }
 
-const plan = () => planM2Job({ svgPath: join(dir, "plate.svg"), previewPath: join(dir, `preview-${++planned}.svg`), leftMm: 10, topMm: 20, ...settings });
+const place = () => ({ name: "plate", previewPath: join(dir, `preview-${++planned}.svg`), leftMm: 10, topMm: 20, material });
+const plan = (layer: Partial<Layer> = {}) => planM2Job({ ...place(), layers: [{ kind: "cut", svgPath: join(dir, "plate.svg"), ...settings, ...layer }] });
 const spot = { measureXMm: 30, measureYMm: 35, basePlateCovered: true };
 
 test("measures, loads the job, and leaves it waiting for the button", async () => {
@@ -214,7 +224,7 @@ test("measures, loads the job, and leaves it waiting for the button", async () =
     assert.deepEqual({ x: m2.laser.at.x, y: m2.laser.at.y }, { x: 0, y: 0 });
     const file = m2.laser.file.toString();
     assert.match(file, /G0Z21\.536\n/);
-    checkGcode(file, placeSvg(plate, 10, 20), settings, calibration, 27.236);
+    checkGcode(file, cut(placeSvg(plate, 10, 20)), calibration, 27.236);
     const { taskID, ...job } = m2.requests.find(r => r.url === "/v1/project/process/parameter")!.data;
     assert.ok(taskID);
     assert.deepEqual(job, {
@@ -271,25 +281,170 @@ test("cancels when loading fails, and warns when it can't", async () => {
 });
 
 test("a design that doesn't fit is refused before anything is contacted", async () => {
-  await assert.rejects(planM2Job({ svgPath: join(dir, "plate.svg"), previewPath: join(dir, "far.svg"), leftMm: 420, topMm: 20, ...settings }), /past where the beam/);
+  await assert.rejects(planM2Job({ ...place(), layers: [{ kind: "cut", svgPath: join(dir, "plate.svg"), ...settings }], previewPath: join(dir, "far.svg"), leftMm: 420, material: { ...material, leftMm: 200 } }), /past where the beam/);
   await assert.rejects(readFile(join(dir, "far.svg")), /ENOENT/);
 });
 
-test("a mark can't be strong enough to cut, and only a cut needs the base plate covered", async () => {
-  const mark = { operation: "mark" as const, powerPercent: 20, speedMmS: 80, passes: 1 };
-  const place = { svgPath: join(dir, "plate.svg"), leftMm: 10, topMm: 20 };
-  await assert.rejects(planM2Job({ ...place, ...settings, operation: "mark", previewPath: join(dir, "strong.svg") }), /too strong for a mark/);
+const light = { powerPercent: 20, speedMmS: 80, passes: 1 };
+
+test("anything that could reach the base plate needs a pad", async () => {
   const m2 = await fakeM2();
   try {
     const uncovered = { measureXMm: 30, measureYMm: 35 };
-    await assert.rejects(loadM2Job({ planId: (await plan()).planId, ...uncovered }, m2.options), /needs a laser-safe pad/);
+    const thin = { ...place(), material: { ...material, thicknessMm: 0.3 }, layers: [{ kind: "score" as const, svgPath: join(dir, "plate.svg"), ...light }] };
+    for (const planned of [await plan(), await plan({ kind: "score" }), await plan({ kind: "cut", ...light }), await plan({ kind: "score", ...light, passes: 3 }), await planM2Job(thin)]) {
+      assert.equal(planned.needsBasePlatePad, true);
+      await assert.rejects(loadM2Job({ planId: planned.planId, ...uncovered }, m2.options), /needs a laser-safe pad/);
+    }
+    // Two light steps on the same spot add up.
+    const layer = { kind: "score" as const, svgPath: join(dir, "plate.svg"), ...light };
+    assert.equal((await planM2Job({ ...place(), layers: [layer, { ...layer }, { ...layer }] })).needsBasePlatePad, true);
     assert.equal(m2.requests.length, 0);
-    const { planId } = await planM2Job({ ...place, ...mark, previewPath: join(dir, "mark.svg") });
+    const { planId, needsBasePlatePad } = await plan({ kind: "score", ...light });
+    assert.equal(needsBasePlatePad, false);
     assert.equal((await loadM2Job({ planId, ...uncovered }, m2.options)).loaded, true);
     assert.deepEqual([...new Set(m2.laser.file.toString().match(/S\d+F\d+/g))], ["S200F4800"]);
+    assert.equal(m2.requests.find(r => r.url === "/v1/project/process/parameter")!.data.smokeFanSpeed, 600);
   } finally {
     await m2.stop();
   }
+});
+
+test("refuses material that isn't there, and measuring beside it", async () => {
+  const m2 = await fakeM2({ distance: 31 });
+  try {
+    await assert.rejects(loadM2Job({ planId: (await plan()).planId, ...spot }, m2.options), /material may be missing/);
+    assert.ok(!m2.urls().some(url => /upload|parameter/.test(url)));
+    await assert.rejects(loadM2Job({ planId: (await plan()).planId, ...spot, measureXMm: 400 }, m2.options), /point on the material/);
+    await assert.rejects(planM2Job({ ...place(), material: { ...material, widthMm: 30 }, layers: [{ kind: "cut", svgPath: join(dir, "plate.svg"), ...settings }] }), /doesn't fit on the material/);
+  } finally {
+    await m2.stop();
+  }
+});
+
+test("reads transforms, inherited colors and scaled pages, and refuses what it can't draw", () => {
+  const [a, b, ...rest] = readSvg(`<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="50mm" viewBox="0 0 200 100">
+    <defs><path d="M0 0L1 1"/></defs><g fill="none" stroke="#F00" stroke-width="2" transform="translate(20 0)"><g transform="scale(2)"><rect x="5" y="5" width="10" height="10"/></g></g>
+    <path style="fill:black;fill-rule:evenodd" d="M0 0h10v10z"/><circle r="3" display="none"/></svg>`);
+  assert.equal(rest.length, 0);
+  assert.deepEqual(boxOf(a!.lines), { left: 15, top: 5, right: 25, bottom: 15 });
+  assert.deepEqual([a!.fill, a!.stroke, a!.strokeWidth], [undefined, "#ff0000", 2]);
+  assert.deepEqual([b!.fill, b!.stroke, b!.evenOdd], ["#000000", undefined, true]);
+  for (const bad of ['<text x="1">hi</text>', '<use href="#a"/>', '<path clip-path="url(#a)" d="M0 0h1"/>', '<style>path{fill:red}</style>', '<image href="x"/>', '<g>']) {
+    assert.throws(() => readSvg(svg(bad)), Error, bad);
+  }
+  assert.throws(() => readSvg('<svg width="10" height="10"/>'), /in mm/);
+});
+
+test("fills areas once, leaves holes, and alternates direction", () => {
+  const square = (x: number, size: number): Point[] => [[x, x], [x + size, x], [x + size, x + size], [x, x + size], [x, x]];
+  const area = (rows: Point[][], spacing: number) => rows.reduce((sum, [a, b]) => sum + Math.abs(b![0] - a![0]), 0) * spacing;
+  const near = (got: number, want: number) => assert.ok(Math.abs(got - want) < 0.01, `${got} is not ${want}`);
+  near(area(fillRows([{ lines: [square(0, 10), square(2, 4)], evenOdd: true }], 0.1), 0.1), 84);
+  near(area(fillRows([{ lines: [square(0, 10), square(2, 4).reverse()], evenOdd: false }], 0.1), 0.1), 84);
+  near(area(fillRows([{ lines: [square(0, 10), square(2, 4)], evenOdd: false }], 0.1), 0.1), 100);
+  near(area(fillRows([{ lines: [square(0, 10)], evenOdd: false }, { lines: [square(5, 10)], evenOdd: false }], 0.1), 0.1), 175);
+  const [first, second] = fillRows([{ lines: [square(0, 10)], evenOdd: false }], 0.1);
+  assert.ok(first![0]![0] < first![1]![0] && second![0]![0] > second![1]![0]);
+});
+
+test("a photo burns in proportion to its darkness", () => {
+  const image = (level: number, alpha = 255) => ({ width: 50, height: 50, data: Uint8Array.from({ length: 10000 }, (_, i) => i % 4 === 3 ? alpha : level) });
+  const share = (rows: Point[][]) => rows.reduce((sum, [a, b]) => sum + Math.abs(b![0] - a![0]), 0) * 0.1 / 100;
+  assert.equal(photoRows(image(255), 10, 0.1).length, 0);
+  assert.equal(photoRows(image(0, 0), 10, 0.1).length, 0);
+  assert.ok(Math.abs(share(photoRows(image(0), 10, 0.1)) - 1) < 0.001);
+  assert.ok(Math.abs(share(photoRows(image(191), 10, 0.1)) - 0.25) < 0.02);
+  assert.ok(Math.abs(share(photoRows(image(191), 10, 0.1, true)) - 0.75) < 0.02);
+});
+
+test("a mixed job engraves first and cuts last, with the beam off while speeding up", async () => {
+  const path = join(dir, "mixed.svg");
+  await writeFile(path, svg('<rect x="0" y="0" width="40" height="30" fill="none" stroke="red"/><rect x="10" y="10" width="20" height="5"/><path stroke="#0a0" d="M0 0h5"/>'));
+  const { job, unusedColors } = await readLayers([
+    { kind: "cut", svgPath: path, color: "#f00", ...settings }, { kind: "engrave", svgPath: path, color: "black", powerPercent: 50, speedMmS: 100, passes: 1 }
+  ]);
+  assert.deepEqual(job.map(({ kind }) => kind), ["engrave", "cut"]);
+  assert.deepEqual(unusedColors, ["#00aa00"]);
+  const placed = placeJob(job, 20, 20);
+  const gcode = buildGcode(placed, calibration, 25);
+  checkGcode(gcode, placed, calibration, 25);
+  const moves = gcode.split("\n").filter(line => /^G[01]X/.test(line));
+  // 100 mm/s takes 5 mm to reach, so the first row starts 5 mm early with the beam off.
+  assert.deepEqual(moves.slice(0, 5), ["G0X24.635Y19.431", "G0X24.635Y19.431", "G1X29.635Y19.431S0F6000", "G1X49.635Y19.431S500F6000", "G1X54.635Y19.431S0F6000"]);
+  assert.throws(() => checkGcode(gcode.replace("X29.635Y19.431S0F6000", "X29.635Y19.431S500F6000"), placed, calibration, 25), /burning outside/);
+  assert.ok(gcode.indexOf("S1000F480") > gcode.lastIndexOf("S500F6000"));
+});
+
+test("estimates the real 55 x 26 mm tag cut, which took 24 seconds", () => {
+  const tag: Point[] = [[180, 150], [235, 150], [235, 176], [180, 176], [180, 150]];
+  const seconds = estimateSeconds(buildGcode(cut([tag]), calibration, 25));
+  assert.ok(seconds >= 22 && seconds <= 30, String(seconds));
+});
+
+test("plans a labelled test grid, one setting per square", async () => {
+  const grid = { kind: "engrave" as const, powers: [10, 20, 30], speeds: [100, 200], passes: 1, cellMm: 6, gapMm: 2, label: light };
+  const planned = await planM2TestGrid({ ...place(), leftMm: 60, grid });
+  assert.equal(planned.legend.length, 6);
+  assert.equal(planned.steps.length, 7);
+  assert.deepEqual(planned.legend[4], { row: 2, column: 2, powerPercent: 20, speedMmS: 200 });
+});
+
+test("follows a job to its end, remembers it, and can plan it again", async () => {
+  const m2 = await fakeM2();
+  try {
+    const sheet = { ...material, sheet: "ply 1" };
+    const layers: Layer[] = [{ kind: "cut", svgPath: join(dir, "plate.svg"), ...settings }];
+    const { planId } = await planM2Job({ ...place(), material: sheet, layers }, m2.options);
+    const { jobId } = await loadM2Job({ planId, ...spot }, m2.options);
+    assert.equal((await watchM2Job({ waitSeconds: 0 }, m2.options)).over, false);
+    m2.laser.state = "WorkPlay";
+    const running = await watchM2Job({ waitSeconds: 0 }, m2.options);
+    assert.deepEqual([running.over, running.jobId], [false, jobId]);
+    assert.equal((await pauseM2Job({}, m2.options)).paused, true);
+    assert.ok(!m2.requests.some(r => /START|RESUME/.test(JSON.stringify(r))));
+    m2.laser.state = "Idle";
+    m2.laser.count++;
+    const done = await watchM2Job({ waitSeconds: 5 }, m2.options);
+    assert.deepEqual([done.over, "outcome" in done && done.outcome, "tookSeconds" in done && done.tookSeconds], [true, "finished", 24]);
+    const [remembered] = await listJobs(m2.options);
+    assert.deepEqual([remembered!.id, remembered!.outcome, remembered!.area], [jobId, "finished", { left: 5, top: 5, right: 35, bottom: 25 }]);
+
+    // The next job goes beside it, and planning on top of it warns.
+    const search = { material: sheet, widthMm: 30, heightMm: 20, marginMm: 3, corner: "top-left" as const, avoid: [] };
+    assert.deepEqual(await findSpot(search, m2.options), { found: true, leftMm: 43, topMm: 18, areasAvoided: 1 });
+    assert.equal((await findSpot({ ...search, widthMm: 292 }, m2.options)).found, false);
+    const again = await repeatM2Job({ ...place(), jobId, material: sheet }, m2.options);
+    assert.match(again.warnings!.join(), /earlier job/);
+    assert.equal((await repeatM2Job({ ...place(), jobId, leftMm: 43, topMm: 18, material: sheet }, m2.options)).warnings, undefined);
+    await loadM2Job({ planId: again.planId, ...spot }, m2.options);
+    await cancelM2Job({}, m2.options);
+    assert.equal((await listJobs(m2.options))[0]!.outcome, "never started");
+  } finally {
+    await m2.stop();
+  }
+});
+
+test("tells a stopped job from a finished one", async () => {
+  const m2 = await fakeM2();
+  try {
+    await loadM2Job({ planId: (await plan()).planId, ...spot }, m2.options);
+    m2.laser.state = "WorkPlay";
+    await watchM2Job({ waitSeconds: 0 }, m2.options);
+    m2.laser.state = "Idle";
+    const result = await watchM2Job({ waitSeconds: 5 }, m2.options);
+    assert.equal("outcome" in result && result.outcome, "stopped early");
+  } finally {
+    await m2.stop();
+  }
+});
+
+test("remembers one setting per material, thickness and kind", async () => {
+  const options = { storePath: join(dir, "settings", "m2.json") };
+  const entry = { material: "Plywood", thicknessMm: 3, kind: "engrave" as const, powerPercent: 50, speedMmS: 240, passes: 1 };
+  assert.equal((await saveSettings(entry, options)).replaced, null);
+  assert.equal((await saveSettings({ ...entry, material: "plywood", speedMmS: 200 }, options)).replaced?.speedMmS, 240);
+  assert.deepEqual((await listSettings(options)).map(({ speedMmS }) => speedMmS), [200]);
 });
 
 test("finds bed positions in a photo and draws the job on it", async () => {

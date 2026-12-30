@@ -1,11 +1,12 @@
 /**
  * Loads a job onto a paired xTool M2. The laser then waits: only a person pressing its button starts the job.
  *
- * Safety: `actions` is the complete list of what this can ask the laser to do besides reading. There is no start command,
- * and none should be added. The sequence matches what xTool Studio 1.11.9 was seen sending to an M2 with a 20W head.
+ * Safety: `actions` is the complete list of what this can ask the laser to do besides reading. There is no start or resume
+ * command, and none should be added. The loading sequence matches what xTool Studio 1.11.9
+ * was seen sending to an M2 with a 20W head.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type WebSocket from "ws";
@@ -13,10 +14,12 @@ import {
   encodePayload, M2Connection, openSocket, record, splitFrames, withPairedLaser, type M2Options, type PairedLaser
 } from "./m2-direct.js";
 import { overlaySvg, readCamera, type Camera } from "./m2-camera.js";
+import { placeJob, readLayers, testGrid, type Grid, type Layer } from "./m2-design.js";
 import {
-  bed, buildGcode, checkGcode, describeJob, headPosition, placeSvg, previewSvg, readCalibration,
-  type Calibration, type Point, type Settings
+  allLines, bed, boxOf, buildGcode, checkGcode, checkSize, describeJob, estimateSeconds, headPosition, overlaps, peakEnergy, previewSvg,
+  readCalibration, runUpMm, travel, within, type Calibration, type Operation, type Point
 } from "./m2-job.js";
+import { materialBox, openJob, readJob, saveJob, updateJob, usedAreas, type Material } from "./m2-store.js";
 import { toMp4, type VideoChunk } from "./mp4.js";
 
 const actions = {
@@ -45,6 +48,7 @@ const videoFrame = 34;
 const jsonFrame = 4;
 const packetBytes = 65536;
 const windowBytes = 5 * 1024 * 1024;
+const maxJobBytes = 20 * 1024 * 1024;
 const maxVideoBytes = 500 * 1024 * 1024;
 const md5 = (data: Buffer) => createHash("md5").update(data).digest("hex");
 
@@ -162,7 +166,7 @@ class JobConnection extends M2Connection {
     let stop: (error?: Error) => void = () => {};
     const done = new Promise<void>((resolve, reject) => { stop = error => error ? reject(error) : resolve(); });
     done.catch(() => {});
-    const timer = setTimeout(() => stop(new Error("The file transfer with the laser timed out.")), 60000);
+    const timer = setTimeout(() => stop(new Error("The file transfer with the laser timed out.")), 180000);
     const closed = () => stop(new Error("The laser closed the file connection."));
     const received = (data: WebSocket.RawData) => {
       try {
@@ -260,16 +264,30 @@ class JobConnection extends M2Connection {
     });
   }
 
-  async load(thickness: number) {
+  async load(thickness: number, smokeFanSpeed: number) {
     await this.act("loadJob", {
       taskID: randomUUID(), filetype: "TXT", filename: "gcode.txt", mode: "MOTOR", type: "PROCESS", workhead: "BLUE_20W",
-      processMode: "PLANE", thickness, raiseKit: false, smokeFanSpeed: 1000
+      processMode: "PLANE", thickness, raiseKit: false, smokeFanSpeed
     });
   }
 
   async cancel() {
     await this.act("control", {}, { action: "CANCEL" });
   }
+
+  async pause() {
+    await this.act("control", {}, { action: "PAUSE" });
+  }
+
+  private async counter(name: "count" | "singleTime"): Promise<number | undefined> {
+    const { code, data } = await this.read("statistics");
+    const value = Number(data[name] ?? NaN);
+    return code === 0 && Number.isFinite(value) ? value : undefined;
+  }
+
+  /** How many jobs the laser has ever finished. */
+  jobsDone = () => this.counter("count");
+  lastJobSeconds = () => this.counter("singleTime");
 
   /** A photo of the whole bed, and where bed positions fall in it. */
   async photo(): Promise<{ photo: Buffer; camera: Camera }> {
@@ -319,25 +337,75 @@ class JobConnection extends M2Connection {
 
 const connect = (paired: PairedLaser) => new JobConnection(paired);
 
-type Plan = { lines: Point[][]; settings: Settings; svgPath: string; expires: number };
+type Plan = { job: Operation[]; name: string; material: Material; estimatedSeconds: number; needsPad: boolean; expires: number };
 const plans = new Map<string, Plan>();
 const planMinutes = 60;
+/** Without a pad, no spot may get more than this many joules per mm. Cutting 3 mm plywood took 2.5. */
+const unpaddedLimit = 0.1;
+/** Thinner material could be burned through even by an engraving, so it needs a pad too. */
+const unpaddedThickness = 2;
+/** The highest material the M2 takes, above its base plate. */
+const maxHeight = 26;
 
-export async function planM2Job(input: Settings & { svgPath: string; leftMm: number; topMm: number; previewPath: string }) {
-  const { svgPath, previewPath, leftMm, topMm, operation, powerPercent, speedMmS, passes } = input;
-  if (!isAbsolute(svgPath) || !/\.svg$/i.test(svgPath)) throw new Error("svgPath must be an absolute path to an .svg file.");
-  if (!isAbsolute(previewPath) || !/\.svg$/i.test(previewPath)) throw new Error("previewPath must be an absolute path to a new .svg file.");
-  if ((await stat(svgPath)).size > 500_000) throw new Error("The SVG is larger than 500 KB.");
-  const lines = placeSvg(await readFile(svgPath, "utf8"), leftMm, topMm);
-  const settings = { operation, powerPercent, speedMmS, passes };
+function takePlan(planId: string): Plan {
+  const plan = plans.get(planId);
+  if (!plan || plan.expires < Date.now()) throw new Error("That plan has expired or doesn't exist. Run m2_plan_job again.");
+  return plan;
+}
+
+export type Placement = { name: string; previewPath: string; leftMm: number; topMm: number; align?: "design" | "page"; material: Material };
+
+/** Check a job, save its picture, and remember it until the user approves it. Contacts nothing. */
+async function savePlan(unplaced: Operation[], { name, previewPath, leftMm, topMm, align, material }: Placement, options: M2Options) {
+  newFile(previewPath, ".svg");
+  checkSize(unplaced);
+  const job = placeJob(unplaced, leftMm, topMm, align);
+  const box = boxOf(allLines(job));
+  const sheet = materialBox(material);
+  if (!within(box, sheet)) throw new Error("The design doesn't fit on the material there. Move it, make it smaller, or correct the material's size and position.");
   // Check it now against a typical calibration, so a design that doesn't fit is refused before anything moves.
   const typical = { offsetX: 0, offsetY: 0, maxDistance: 31 };
-  checkGcode(buildGcode(lines, settings, typical, 25), lines, settings, typical, 25);
-  await writeFile(previewPath, previewSvg(lines), { flag: "wx" });
+  const gcode = buildGcode(job, typical, 25);
+  if (gcode.length > maxJobBytes) throw new Error("The job is too detailed to send this way. Use wider line spacing, or a smaller design.");
+  checkGcode(gcode, job, typical, 25);
+  const used = await usedAreas(material, options);
+  await writeFile(previewPath, previewSvg(job, { material: sheet, used }), { flag: "wx" });
   for (const [id, plan] of plans) if (plan.expires < Date.now()) plans.delete(id);
   const planId = randomUUID();
-  plans.set(planId, { lines, settings, svgPath, expires: Date.now() + planMinutes * 60_000 });
-  return { planId, previewPath, laser: "20W blue", bedMm: bed, ...describeJob(lines, settings), validForMinutes: planMinutes };
+  const estimatedSeconds = estimateSeconds(gcode);
+  const energy = peakEnergy(job);
+  const needsPad = job.some(({ kind }) => kind === "cut") || energy > unpaddedLimit || material.thicknessMm < unpaddedThickness;
+  plans.set(planId, { job, name, material, estimatedSeconds, needsPad, expires: Date.now() + planMinutes * 60_000 });
+  const rows = job.filter(step => step.rows);
+  const shortRunUp = rows.some(({ lines, settings }) => {
+    const { left, right } = boxOf(lines);
+    return left < runUpMm(settings.speedMmS) || right > travel.x - runUpMm(settings.speedMmS);
+  });
+  const warnings = [
+    ...(used.some(area => overlaps(area, box)) ? ["This overlaps an area an earlier job used on this sheet. That is only right for a second step on the same piece."] : []),
+    ...(rows.length ? ["Engraving sent without xTool Studio hasn't been tried on a real M2. Try a small piece on scrap first."] : []),
+    ...(shortRunUp ? ["There isn't room beside the design for the head to reach full speed, so its edges may burn darker. Move it inwards or use a lower speed."] : [])
+  ];
+  return {
+    planId, name, previewPath, laser: "20W blue", bedMm: bed, material, ...describeJob(job), estimatedMinutes: Number((estimatedSeconds / 60).toFixed(1)),
+    peakJoulesPerMm: Number(energy.toFixed(3)), needsBasePlatePad: needsPad, ...(warnings.length ? { warnings } : {}), validForMinutes: planMinutes
+  };
+}
+
+export async function planM2Job({ layers, ...placement }: Placement & { layers: Layer[] }, options: M2Options = {}) {
+  const { job, unusedColors } = await readLayers(layers);
+  return { ...await savePlan(job, placement, options), ...(unusedColors.length ? { colorsLeftOut: unusedColors } : {}) };
+}
+
+export async function planM2TestGrid({ grid, ...placement }: Placement & { grid: Grid }, options: M2Options = {}) {
+  const { job, legend } = testGrid(grid);
+  return { ...await savePlan(job, placement, options), legend };
+}
+
+/** Plan an earlier job again. It still has to be approved and loaded like any other. */
+export async function repeatM2Job({ jobId, ...placement }: Omit<Placement, "name" | "align"> & { jobId: string }, options: M2Options = {}) {
+  const { name, job } = await readJob(jobId, options);
+  return savePlan(job, { ...placement, name }, options);
 }
 
 export async function loadM2Job(
@@ -345,36 +413,45 @@ export async function loadM2Job(
     { host?: string; planId: string; measureXMm: number; measureYMm: number; basePlateCovered?: boolean },
   options: M2Options = {}
 ) {
-  const plan = plans.get(planId);
-  if (!plan || plan.expires < Date.now()) throw new Error("That plan has expired or doesn't exist. Run m2_plan_job again.");
-  if (plan.settings.operation === "cut" && !basePlateCovered) {
-    throw new Error("A cut needs a laser-safe pad on the base plate. Ask the user to confirm it is there.");
+  const { job, name, material, estimatedSeconds, needsPad } = takePlan(planId);
+  if (needsPad && !basePlateCovered) {
+    throw new Error("This job could reach the base plate, so it needs a laser-safe pad there. Ask the user to confirm it is in place.");
   }
+  const at = { left: measureXMm, top: measureYMm, right: measureXMm, bottom: measureYMm };
+  if (!within(at, materialBox(material))) throw new Error("Measure at a point on the material.");
   return withPairedLaser(host, options, connect, async (laser, target) => {
     await laser.requireReady();
+    const jobsDone = await laser.jobsDone();
     const calibration = await laser.calibration();
     const spot = headPosition([measureXMm, measureYMm], calibration);
-    if (spot[0] < 0 || spot[1] < 0 || spot[0] > 426 || spot[1] > 320) throw new Error("The laser can't measure at that point. Choose one further onto the bed.");
+    if (spot[0] < 0 || spot[1] < 0 || spot[0] > travel.x || spot[1] > travel.y) throw new Error("The laser can't measure at that point. Choose one further onto the bed.");
     let distance: number;
     try {
       distance = await laser.distanceAt(spot);
     } finally {
       await laser.moveTo([0, 0]);
     }
-    const gcode = buildGcode(plan.lines, plan.settings, calibration, distance);
-    checkGcode(gcode, plan.lines, plan.settings, calibration, distance);
-    await laser.requireReady();
+    const gcode = buildGcode(job, calibration, distance);
     const surfaceMm = Number((calibration.maxDistance - distance).toFixed(4));
+    if (surfaceMm < material.thicknessMm - 0.7) {
+      throw new Error(`The surface there is ${surfaceMm.toFixed(1)} mm above the base plate, lower than material ${material.thicknessMm} mm thick. ` +
+        "The material may be missing, thinner than planned, or somewhere else.");
+    }
+    if (surfaceMm > maxHeight) throw new Error(`The surface is ${surfaceMm.toFixed(1)} mm above the base plate. The M2 takes ${maxHeight} mm at most.`);
+    checkGcode(gcode, job, calibration, distance);
+    await laser.requireReady();
     let state: string;
+    let jobId: string;
     try {
       await laser.upload("gcode.txt", Buffer.from(gcode));
-      await laser.load(surfaceMm);
+      await laser.load(surfaceMm, job.some(({ kind }) => kind === "cut") ? 1000 : 600);
       state = await laser.state();
       for (let tries = 0; state !== "WorkReady" && tries < 20; tries++) {
         await delay(250);
         state = await laser.state();
       }
       if (state !== "WorkReady") throw new Error(`The laser did not get ready for the job (${state}).`);
+      jobId = await saveJob({ name, material, job, estimatedSeconds, jobsDone, host: target }, options);
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
       const cancelled = await laser.cancel().then(() => true, () => false);
@@ -383,9 +460,73 @@ export async function loadM2Job(
     }
     plans.delete(planId);
     return {
-      host: target, loaded: true, started: false, surfaceAboveBaseMm: Number(surfaceMm.toFixed(1)), ...describeJob(plan.lines, plan.settings),
-      next: "The job is waiting on the laser. Pressing the laser's button starts it, so only a person standing there should. Use m2_cancel_job to unload it."
+      host: target, jobId, loaded: true, started: false, surfaceAboveBaseMm: Number(surfaceMm.toFixed(1)), ...describeJob(job),
+      estimatedMinutes: Number((estimatedSeconds / 60).toFixed(1)),
+      next: "The job is waiting on the laser. Pressing the laser's button starts it, so only a person standing there should. " +
+        "Use m2_watch_job to follow it, or m2_cancel_job to unload it."
     };
+  });
+}
+
+const isPaused = (state: string) => /pause/i.test(state);
+const isOver = (state: string) => /^(idle|sleep|finish)/i.test(state);
+
+/** Follow the last loaded job until it finishes, pauses or stops, or `waitSeconds` pass. Only reads. */
+export async function watchM2Job(
+  { host, waitSeconds }: { host?: string; waitSeconds: number }, options: M2Options = {},
+  report: (update: { percent: number; state: string }) => void = () => {}
+) {
+  return withPairedLaser(host, options, connect, async (laser, target) => {
+    const latest = await openJob(target, options);
+    const deadline = Date.now() + waitSeconds * 1000;
+    for (;;) {
+      const state = await laser.state();
+      const now = Date.now();
+      if (latest && !latest.startedAt && (state === "WorkPlay" || isPaused(state))) {
+        latest.startedAt = new Date(now).toISOString();
+        await updateJob(latest, options);
+      }
+      const elapsedSeconds = latest?.startedAt ? Math.round((now - Date.parse(latest.startedAt)) / 1000) : 0;
+      const about = {
+        host: target, state,
+        ...(latest ? { jobId: latest.id, name: latest.name, estimatedSeconds: latest.estimatedSeconds, elapsedSeconds } : { note: "This job wasn't loaded by this server, so only its state is known." })
+      };
+      if (isOver(state)) {
+        if (!latest) return { ...about, over: true };
+        // The laser counts finished jobs, which tells one that finished from one that was cancelled. The count can lag.
+        let done = await laser.jobsDone();
+        for (let tries = 0; latest.startedAt && done === latest.jobsDone && tries < 8; tries++) {
+          await delay(250);
+          done = await laser.jobsDone();
+        }
+        const counted = done !== undefined && latest.jobsDone !== undefined;
+        const outcome = counted ? done! > latest.jobsDone! ? "finished" : latest.startedAt ? "stopped early" : "never started"
+          : latest.startedAt ? "over" : "unknown";
+        const tookSeconds = outcome === "finished" ? await laser.lastJobSeconds() : undefined;
+        await updateJob({ ...latest, outcome, endedAt: new Date(now).toISOString(), ...(tookSeconds ? { tookSeconds } : {}) }, options);
+        return { ...about, over: true, outcome, ...(tookSeconds ? { tookSeconds } : {}) };
+      }
+      const percent = latest?.startedAt ? Math.min(99, Math.round(100 * elapsedSeconds / latest.estimatedSeconds)) : 0;
+      report({ percent, state });
+      if (isPaused(state) || now >= deadline) return { ...about, over: false, ...(latest ? { aboutPercentDone: percent } : {}) };
+      await delay(Math.min(1000, deadline - now));
+    }
+  });
+}
+
+/** Pause a running job. There is deliberately no way to resume from here, because that would fire the laser. */
+export async function pauseM2Job({ host }: { host?: string }, options: M2Options = {}) {
+  return withPairedLaser(host, options, connect, async (laser, target) => {
+    const before = await laser.state();
+    if (before !== "WorkPlay") return { host: target, paused: isPaused(before), state: before, note: "No job was running." };
+    await laser.pause();
+    let state = await laser.state();
+    for (let tries = 0; state === "WorkPlay" && tries < 20; tries++) {
+      await delay(250);
+      state = await laser.state();
+    }
+    if (state === "WorkPlay") throw new Error("The laser accepted the pause but is still running. Open its lid to stop it.");
+    return { host: target, paused: !isOver(state), state, next: "Only a person at the laser can carry on, with its button. Or use m2_cancel_job." };
   });
 }
 
@@ -400,6 +541,8 @@ export async function cancelM2Job({ host }: { host?: string }, options: M2Option
       state = await laser.state();
     }
     if (state !== "Idle") throw new Error(`The laser accepted the cancel but still reports ${state}. Open its lid.`);
+    const job = await openJob(target, options);
+    if (job) await updateJob({ ...job, outcome: before === "WorkReady" && !job.startedAt ? "never started" : "stopped early", endedAt: new Date().toISOString() }, options);
     return { host: target, cancelled: true, stateBefore: before, state };
   });
 }
@@ -415,14 +558,13 @@ export async function photoM2(
 ) {
   newFile(photoPath, ".jpg");
   if (Boolean(planId) !== Boolean(overlayPath)) throw new Error("Give planId and overlayPath together.");
-  const plan = planId ? plans.get(planId) : undefined;
-  if (planId && !plan) throw new Error("That plan has expired or doesn't exist. Run m2_plan_job again.");
+  const plan = planId ? takePlan(planId) : undefined;
   if (overlayPath) newFile(overlayPath, ".svg");
   return withPairedLaser(host, options, connect, async (laser, target) => {
     const state = await laser.state();
     const { photo, camera } = await laser.photo();
     await writeFile(photoPath, photo, { flag: "wx" });
-    if (plan && overlayPath) await writeFile(overlayPath, overlaySvg(photo, camera, plan.lines, heightMm), { flag: "wx" });
+    if (plan && overlayPath) await writeFile(overlayPath, overlaySvg(photo, camera, allLines(plan.job), heightMm), { flag: "wx" });
     return {
       host: target, photoPath, ...(overlayPath ? { overlayPath } : {}), state,
       ...(state === "Sleep" ? { note: "The laser is asleep, so its lights are off and the photo is probably black." } : {})

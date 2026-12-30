@@ -27,12 +27,17 @@
     "@modelcontextprotocol/sdk": "^1.12.0",
     "@xtool-mcp/core": "workspace:*",
     "fflate": "^0.8.3",
+    "jpeg-js": "^0.4.4",
+    "opentype.js": "^2.0.2",
+    "pngjs": "^7.0.0",
     "svgpath": "^2.8.0",
     "ws": "^8.18.0",
     "zod": "^3.23.8"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
+    "@types/opentype.js": "^1.3.10",
+    "@types/pngjs": "^6.0.5",
     "@types/ws": "^8.18.2",
     "tsup": "^8.3.5",
     "tsx": "^4.19.2",

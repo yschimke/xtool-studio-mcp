@@ -163,15 +163,23 @@ These tools don't use Studio. They send only read requests from a fixed list, so
 
 | 工具 / Tool | 中文 | English |
 | --- | --- | --- |
-| `m2_plan_job` | 将 SVG 轮廓规划为 20W 切割或浅标记任务并生成位置预览，不连接机器 | Plan a 20W cut or shallow mark from an SVG's outlines and save a picture of where it lands. Contacts nothing |
+| `m2_plan_job` | 将 SVG、照片或文字规划为雕刻、划线和切割任务并生成位置预览，不连接机器 | Plan a job that engraves, scores and cuts SVGs, photos or text, and save a picture of where it lands. Contacts nothing |
+| `m2_plan_test_grid` | 规划功率和速度测试网格 | Plan a grid of small squares to find a material's power and speed |
+| `m2_find_spot` | 在材料角落附近寻找未使用的位置 | Find a free spot near a corner of the material, avoiding what earlier jobs used |
+| `m2_material_settings` / `m2_save_material_settings` | 列出或保存已验证的材料参数 | List or save settings that worked |
+| `m2_job_history` / `m2_repeat_job` | 查看历史任务，或重新规划其中一个 | List past jobs, or plan one again |
 | `m2_load_job` | 移动激光头测量材料高度，然后将任务装载到 M2 等待。必须由现场人员按机器按钮启动 | Move the head to measure the material, then leave the job waiting on the M2. Someone at the laser starts it with its button |
+| `m2_watch_job` | 跟踪任务直到完成、暂停或停止 | Follow the job until it finishes, pauses or stops |
 | `m2_photo` | 用顶部摄像头拍摄工作台，并可在照片上标出任务位置 | Photograph the bed, and optionally draw a planned job where it will land |
 | `m2_film_job` | 拍摄已装载的任务直到结束，保存为 MP4 | Film the loaded job until it ends, and save an MP4 |
+| `m2_pause_job` | 暂停任务，只能由现场人员在机器上继续 | Pause the job. Only someone at the laser can carry on |
 | `m2_cancel_job` | 停止并卸载 M2 上等待或运行中的任务 | Stop and unload the job waiting or running on the M2 |
 
-默认关闭，设置环境变量 `XTOOL_M2_JOBS=1` 后启用。仅支持 20W 蓝光激光头在平台上沿线切割或浅标记，不支持填充雕刻和图片。没有远程启动命令。
+默认关闭，设置环境变量 `XTOOL_M2_JOBS=1` 后启用。仅支持平台上的 20W 蓝光激光头。填充和照片雕刻使用切割任务中见过的指令，尚未在真机上验证，请先用小块废料测试。不支持彩色打印。没有远程启动或继续命令。切割、较强的雕刻以及薄于 2 mm 的材料，装载前必须确认底板上有保护垫。
 
-Off unless you set the environment variable `XTOOL_M2_JOBS=1`. Only line cuts and marks with the 20W blue laser on the flat bed are supported, not filled engraving or images. There is no remote start.
+Off unless you set the environment variable `XTOOL_M2_JOBS=1`. Only the 20W blue laser on the flat bed is supported. Filled and photo engraving reuse the commands seen in a real cut and haven't been tried on a real M2, so start with a small piece of scrap. Color printing isn't supported. There is no remote start or resume. Before loading a cut, a strong engraving, or anything on material thinner than 2 mm, you must confirm that a laser-safe pad covers the base plate.
+
+Jobs and material settings are remembered beside the pairing, in `~/.config/xtool-studio-mcp/`.
 
 ### 本地文件 · Local project files
 

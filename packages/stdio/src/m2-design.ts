@@ -1,0 +1,337 @@
+/** Reads drawings, photos and text, and turns them into the lines a laser follows. Nothing here talks to the laser. */
+import { readFile, stat } from "node:fs/promises";
+import { isAbsolute } from "node:path";
+import jpeg from "jpeg-js";
+import opentype from "opentype.js";
+import { PNG } from "pngjs";
+import svgpath from "svgpath";
+import { boxOf, flatten, isClosed, order, shift, type Box, type Kind, type Operation, type Point, type Settings } from "./m2-job.js";
+
+export type Layer = Settings & {
+  kind: Kind;
+  svgPath?: string;
+  /** Use only shapes drawn in this color. */
+  color?: string;
+  imagePath?: string;
+  widthMm?: number;
+  invert?: boolean;
+  text?: string;
+  fontPath?: string;
+  heightMm?: number;
+  /** Where an image or text goes, in the same coordinates as the drawing. */
+  xMm?: number;
+  yMm?: number;
+  lineSpacingMm?: number;
+};
+
+/** An outline to fill. Holes are whatever `evenOdd` or the direction of its lines says they are. */
+type Area = { lines: Point[][]; evenOdd: boolean };
+type Shape = { lines: Point[][]; fill?: string; stroke?: string; strokeWidth: number; evenOdd: boolean };
+
+const named: Record<string, string> = { black: "#000000", white: "#ffffff", red: "#ff0000", lime: "#00ff00", green: "#008000", blue: "#0000ff" };
+
+export function normalizeColor(value: string | undefined): string | undefined {
+  const color = value?.trim().toLowerCase();
+  if (!color || color === "none" || color === "transparent") return undefined;
+  if (named[color]) return named[color];
+  if (/^#[\da-f]{3}$/.test(color)) return `#${[...color.slice(1)].map(c => c + c).join("")}`;
+  const rgb = color.match(/^rgb\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)\s*\)$/);
+  if (rgb) return `#${rgb.slice(1).map(n => Number(n).toString(16).padStart(2, "0")).join("")}`;
+  return color;
+}
+
+const number = (value: string | undefined, fallback = 0): number => {
+  if (value === undefined) return fallback;
+  const match = value.trim().match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(?:px|mm)?$/i);
+  if (!match) throw new Error(`The SVG has a size this can't read: ${value}`);
+  return Number(match[1]);
+};
+
+function pathOf(tag: string, a: Record<string, string>): string {
+  const n = (name: string) => number(a[name]);
+  if (tag === "path") return a.d ?? "";
+  if (tag === "line") return `M${n("x1")} ${n("y1")}L${n("x2")} ${n("y2")}`;
+  if (tag === "polyline" || tag === "polygon") return a.points?.trim() ? `M${a.points.trim()}${tag === "polygon" ? "Z" : ""}` : "";
+  if (tag === "circle" || tag === "ellipse") {
+    const [cx, cy] = [n("cx"), n("cy")];
+    const [rx, ry] = tag === "circle" ? [n("r"), n("r")] : [n("rx"), n("ry")];
+    return rx > 0 && ry > 0 ? `M${cx - rx} ${cy}a${rx} ${ry} 0 1 0 ${rx * 2} 0a${rx} ${ry} 0 1 0 ${-rx * 2} 0Z` : "";
+  }
+  const [x, y, w, h] = [n("x"), n("y"), n("width"), n("height")];
+  if (!(w > 0 && h > 0)) return "";
+  const rx = Math.min(number(a.rx ?? a.ry), w / 2);
+  const ry = Math.min(number(a.ry ?? a.rx), h / 2);
+  if (!(rx > 0 && ry > 0)) return `M${x} ${y}h${w}v${h}h${-w}Z`;
+  const arc = (dx: number, dy: number) => `a${rx} ${ry} 0 0 1 ${dx} ${dy}`;
+  return `M${x + rx} ${y}h${w - 2 * rx}${arc(rx, ry)}v${h - 2 * ry}${arc(-rx, ry)}h${2 * rx - w}${arc(-rx, -ry)}v${2 * ry - h}${arc(rx, -ry)}Z`;
+}
+
+const ignored = new Set(["title", "desc", "metadata", "defs", "sodipodi:namedview"]);
+const drawn = new Set(["path", "line", "polyline", "polygon", "circle", "ellipse", "rect"]);
+const inherited = ["fill", "stroke", "stroke-width", "fill-rule", "display", "visibility"];
+
+/** Every visible shape in an SVG, in millimeters. Refuses anything it would draw wrongly. */
+export function readSvg(svg: string): Shape[] {
+  const source = svg.replace(/<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE[^>]*>/g, "");
+  const shapes: Shape[] = [];
+  type Level = { tag: string; style: Record<string, string>; transforms: string[]; skip: boolean };
+  const stack: Level[] = [{ tag: "", style: { fill: "#000000", "stroke-width": "1" }, transforms: [], skip: false }];
+  let scale: string | undefined;
+  for (const [, closing, tag, body, single] of source.matchAll(/<(\/?)([A-Za-z_][\w:.-]*)((?:[^<>"']|"[^"]*"|'[^']*')*?)(\/?)>/g)) {
+    const parent = stack[stack.length - 1]!;
+    if (closing) {
+      if (parent.tag !== tag) throw new Error("The SVG's tags don't match up.");
+      stack.pop();
+      continue;
+    }
+    const a: Record<string, string> = {};
+    for (const m of body!.matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) a[m[1]!] = m[2] ?? m[3]!;
+    for (const m of (a.style ?? "").matchAll(/([\w-]+)\s*:\s*([^;]+)/g)) a[m[1]!] = m[2]!.trim();
+    const level: Level = {
+      tag: tag!, style: { ...parent.style }, transforms: [...parent.transforms], skip: parent.skip || ignored.has(tag!)
+    };
+    for (const name of inherited) if (a[name] !== undefined && a[name] !== "inherit") level.style[name] = a[name];
+    if (!single) stack.push(level);
+    if (level.skip) continue;
+    for (const name of ["clip-path", "mask", "filter", "class", "stroke-dasharray"]) {
+      if (a[name] && a[name] !== "none") throw new Error(`The SVG uses ${name}, which this can't follow. Flatten it to plain paths first.`);
+    }
+    if (tag === "svg") {
+      if (scale !== undefined) throw new Error("The SVG has another SVG inside it. Flatten it first.");
+      const [width, height] = [a.width, a.height].map(size => Number(size?.match(/^\s*([\d.]+)\s*mm\s*$/)?.[1]));
+      const box = a.viewBox?.trim().split(/[\s,]+/).map(Number) ?? [0, 0, width, height];
+      if (!(width! > 0 && height! > 0) || box.length !== 4 || !box.every(n => Number.isFinite(n)) || !(box[2]! > 0 && box[3]! > 0)) {
+        throw new Error("The SVG needs a width and height in mm.");
+      }
+      const [sx, sy] = [width! / box[2]!, height! / box[3]!];
+      if (Math.abs(sx / sy - 1) > 0.001) throw new Error("The SVG's viewBox has a different shape from its width and height.");
+      scale = `matrix(${sx} 0 0 ${sy} ${-box[0]! * sx} ${-box[1]! * sy})`;
+      level.transforms.push(scale);
+      continue;
+    }
+    if (scale === undefined) throw new Error("This isn't an SVG drawing.");
+    if (a.transform) level.transforms.push(a.transform);
+    if (tag === "g") continue;
+    if (!drawn.has(tag!)) throw new Error(`The SVG has a <${tag}>, which this can't read. Flatten it to plain paths first.`);
+    if (level.style.display === "none" || level.style.visibility === "hidden") continue;
+    const d = pathOf(tag!, a);
+    if (!d) continue;
+    // Outermost transform last: svgpath applies them in the order they are written, right to left.
+    const path = level.transforms.reduceRight((p, t) => svgpath(p).transform(t).toString(), d);
+    const probe = level.transforms.reduceRight((p, t) => svgpath(p).transform(t).toString(), "M0 0L1 0L1 1");
+    const [o, u, v] = [...probe.matchAll(/-?[\d.]+(?:e-?\d+)?/g)].map(Number).reduce<number[][]>((all, n, i) => (i % 2 ? all[all.length - 1]!.push(n) : all.push([n]), all), []);
+    const area = Math.abs((u![0]! - o![0]!) * (v![1]! - u![1]!) - (u![1]! - o![1]!) * (v![0]! - u![0]!));
+    shapes.push({
+      lines: flatten(path), fill: normalizeColor(level.style.fill), stroke: normalizeColor(level.style.stroke),
+      strokeWidth: number(level.style["stroke-width"], 1) * Math.sqrt(area), evenOdd: level.style["fill-rule"] === "evenodd"
+    });
+  }
+  if (scale === undefined) throw new Error("This isn't an SVG drawing.");
+  if (stack.length !== 1) throw new Error("The SVG is cut off.");
+  return shapes;
+}
+
+/** The area a stroke covers: a strip along each piece, with round joins. */
+function strokeAreas(lines: Point[][], width: number): Area[] {
+  const r = width / 2;
+  return lines.flatMap(line => line.flatMap((a, i): Area[] => {
+    const areas: Area[] = [];
+    const b = line[i + 1];
+    if (b) {
+      const size = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+      const [nx, ny] = [-(b[1] - a[1]) / size * r, (b[0] - a[0]) / size * r];
+      areas.push({ evenOdd: false, lines: [[[a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny], [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny]]] });
+    }
+    if ((i > 0 && b) || (i === 0 && isClosed(line))) {
+      areas.push({ evenOdd: false, lines: [Array.from({ length: 16 }, (_, k): Point => [a[0] + r * Math.cos(k * Math.PI / 8), a[1] + r * Math.sin(k * Math.PI / 8)])] });
+    }
+    return areas;
+  }));
+}
+
+/** Horizontal rows that fill every area, once each however much the areas overlap. */
+export function fillRows(areas: Area[], spacing: number): Point[][] {
+  const rows = new Map<number, [number, number][]>();
+  for (const { lines, evenOdd } of areas) {
+    const crossings = new Map<number, [x: number, direction: number][]>();
+    for (const line of lines) line.forEach((a, i) => {
+      const b = line[(i + 1) % line.length]!;
+      const [low, high] = a[1] < b[1] ? [a, b] : [b, a];
+      // Rows sit halfway between multiples of the spacing, so shapes on round numbers don't graze them.
+      for (let row = Math.ceil(low[1] / spacing - 0.5); (row + 0.5) * spacing < high[1]; row++) {
+        const y = (row + 0.5) * spacing;
+        const x = low[0] + (high[0] - low[0]) * (y - low[1]) / (high[1] - low[1]);
+        crossings.set(row, [...crossings.get(row) ?? [], [x, a[1] < b[1] ? 1 : -1]]);
+      }
+    });
+    for (const [row, found] of crossings) {
+      found.sort((p, q) => p[0] - q[0]);
+      const spans = rows.get(row) ?? [];
+      let wound = 0;
+      found.forEach(([x, direction], i) => {
+        wound += evenOdd ? 1 : direction;
+        const next = found[i + 1];
+        if (next && (evenOdd ? wound % 2 : wound)) spans.push([x, next[0]]);
+      });
+      rows.set(row, spans);
+    }
+  }
+  return serpentine([...rows].map(([row, spans]) => ({ y: (row + 0.5) * spacing, spans })));
+}
+
+/** Join touching spans, drop specks, and alternate the direction of each row. */
+function serpentine(rows: { y: number; spans: [number, number][] }[]): Point[][] {
+  const lines: Point[][] = [];
+  let forward = true;
+  for (const { y, spans } of rows.sort((a, b) => a.y - b.y)) {
+    const joined: [number, number][] = [];
+    for (const [from, to] of spans.sort((a, b) => a[0] - b[0])) {
+      const last = joined[joined.length - 1];
+      if (last && from <= last[1] + 0.01) last[1] = Math.max(last[1], to);
+      else joined.push([from, to]);
+    }
+    const kept = joined.filter(([from, to]) => to - from > 0.03).map(([from, to]): Point[] => forward ? [[from, y], [to, y]] : [[to, y], [from, y]]);
+    if (!kept.length) continue;
+    lines.push(...(forward ? kept : kept.reverse()));
+    forward = !forward;
+  }
+  return lines;
+}
+
+/** Turn a photo into rows of dots, darker where the photo is darker. */
+export function photoRows(image: { width: number; height: number; data: Uint8Array }, widthMm: number, spacing: number, invert = false): Point[][] {
+  const columns = Math.round(widthMm / spacing);
+  const count = Math.round(columns * image.height / image.width);
+  if (columns < 2 || count < 2 || columns * count > 4_000_000) throw new Error("The photo is too small or too large at that size.");
+  let carried = new Float64Array(columns + 2);
+  const rows: { y: number; spans: [number, number][] }[] = [];
+  for (let row = 0; row < count; row++) {
+    const next = new Float64Array(columns + 2);
+    const spans: [number, number][] = [];
+    for (let column = 0; column < columns; column++) {
+      const [x0, x1] = [column, column + 1].map(n => Math.floor(n * image.width / columns)) as Point;
+      const [y0, y1] = [row, row + 1].map(n => Math.floor(n * image.height / count)) as Point;
+      let [dark, samples] = [0, 0];
+      for (let y = y0; y < Math.max(y1, y0 + 1); y++) for (let x = x0; x < Math.max(x1, x0 + 1); x++) {
+        const i = (y * image.width + x) * 4;
+        const light = (0.299 * image.data[i]! + 0.587 * image.data[i + 1]! + 0.114 * image.data[i + 2]!) / 255;
+        dark += (invert ? light : 1 - light) * image.data[i + 3]! / 255;
+        samples++;
+      }
+      // Floyd-Steinberg: pass what each dot got wrong on to its neighbours.
+      const want = dark / samples + carried[column + 1]!;
+      const on = want >= 0.5;
+      const error = want - (on ? 1 : 0);
+      carried[column + 2]! += error * 7 / 16;
+      next[column]! += error * 3 / 16;
+      next[column + 1]! += error * 5 / 16;
+      next[column + 2]! += error / 16;
+      if (on) spans.push([column * spacing, (column + 1) * spacing]);
+    }
+    carried = next;
+    rows.push({ y: (row + 0.5) * spacing, spans });
+  }
+  return serpentine(rows);
+}
+
+async function readLimited(path: string, extensions: RegExp, maxMb: number): Promise<Buffer> {
+  if (!isAbsolute(path) || !extensions.test(path)) throw new Error(`${path} must be an absolute path to a ${extensions.source.replace(/[^a-z|]/g, "").split("|").join(" or ")} file.`);
+  if ((await stat(path)).size > maxMb * 1_000_000) throw new Error(`${path} is larger than ${maxMb} MB.`);
+  return readFile(path);
+}
+
+async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promise<Pick<Operation, "lines" | "rows">> {
+  const spacing = layer.lineSpacingMm ?? 0.1;
+  const at = (lines: Point[][]) => shift(lines, layer.xMm ?? 0, layer.yMm ?? 0);
+  if ([layer.svgPath, layer.imagePath, layer.text].filter(Boolean).length !== 1) throw new Error("Give each step exactly one of svgPath, imagePath or text.");
+  if (layer.imagePath) {
+    if (layer.kind !== "engrave") throw new Error("Photos can only be engraved.");
+    if (!layer.widthMm) throw new Error("A photo needs widthMm.");
+    const file = await readLimited(layer.imagePath, /\.(png|jpg|jpeg)$/i, 20);
+    const image = /\.png$/i.test(layer.imagePath) ? PNG.sync.read(file) : jpeg.decode(file, { useTArray: true, maxMemoryUsageInMB: 512 });
+    return { lines: at(photoRows(image, layer.widthMm, spacing, layer.invert)), rows: true };
+  }
+  let shapes: Shape[];
+  if (layer.text) {
+    if (!layer.fontPath || !layer.heightMm) throw new Error("Text needs fontPath and heightMm.");
+    const file = await readLimited(layer.fontPath, /\.(ttf|otf)$/i, 30);
+    const font = opentype.parse(file.buffer.slice(file.byteOffset, file.byteOffset + file.length) as ArrayBuffer);
+    const missing = [...layer.text].find(c => c.trim() && font.charToGlyphIndex(c) === 0);
+    if (missing) throw new Error(`The font has no "${missing}".`);
+    const lines = flatten(font.getPath(layer.text, 0, 0, layer.heightMm).toPathData(4));
+    if (!lines.length) throw new Error("The text is empty.");
+    const box = boxOf(lines);
+    shapes = [{ lines: at(shift(lines, -box.left, -box.top)), fill: "#000000", strokeWidth: 0, evenOdd: false }];
+  } else {
+    const all = readSvg((await readLimited(layer.svgPath!, /\.(svg)$/i, 5)).toString("utf8"));
+    const color = normalizeColor(layer.color);
+    const colors = unused.get(layer.svgPath!) ?? new Set(all.flatMap(({ fill, stroke }) => [fill, stroke]).filter(c => c !== undefined));
+    if (color) colors.delete(color); else colors.clear();
+    unused.set(layer.svgPath!, colors);
+    shapes = color ? all.filter(({ fill, stroke }) => fill === color || stroke === color) : all;
+    if (!shapes.length) throw new Error(`${layer.svgPath} has nothing drawn in ${layer.color ?? "any color"}.`);
+    if (color) shapes = shapes.map(shape => ({ ...shape, fill: shape.fill === color ? color : undefined, stroke: shape.stroke === color ? color : undefined }));
+  }
+  if (layer.kind !== "engrave") {
+    // Two identical outlines would burn the same line twice.
+    const lines = new Map(shapes.flatMap(shape => shape.lines).map(line => [line.map(p => p.map(n => n.toFixed(2)).join()).join(" "), line]));
+    return { lines: order([...lines.values()]) };
+  }
+  const areas = shapes.flatMap(({ lines, fill, stroke, strokeWidth, evenOdd }): Area[] => [
+    ...(fill ? [{ lines, evenOdd }] : []), ...(stroke ? strokeAreas(lines, Math.max(strokeWidth, spacing)) : [])
+  ]);
+  const lines = fillRows(areas, spacing);
+  if (!lines.length) throw new Error("A step has nothing to engrave. Only filled shapes and strokes can be engraved.");
+  return { lines, rows: true };
+}
+
+const kinds: Kind[] = ["engrave", "score", "cut"];
+
+/** Read every step, engraving before scoring before cutting, so nothing is loose before it is marked. */
+export async function readLayers(layers: Layer[]): Promise<{ job: Operation[]; unusedColors: string[] }> {
+  const unused = new Map<string, Set<string>>();
+  const job: Operation[] = [];
+  for (const kind of kinds) for (const layer of layers.filter(layer => layer.kind === kind)) {
+    const { powerPercent, speedMmS, passes } = layer;
+    job.push({ kind, settings: { powerPercent, speedMmS, passes }, ...await readLayer(layer, unused) });
+  }
+  return { job, unusedColors: [...new Set([...unused.values()].flatMap(colors => [...colors]))] };
+}
+
+/** Digits as strokes, like a calculator's, so labels need no font. */
+const segments: Record<string, string> = { 0: "abcdef", 1: "bc", 2: "abged", 3: "abgcd", 4: "fgbc", 5: "afgcd", 6: "afgedc", 7: "abc", 8: "abcdefg", 9: "abcdfg" };
+const strokes: Record<string, [Point, Point]> = {
+  a: [[0, 0], [1, 0]], b: [[1, 0], [1, 1]], c: [[1, 1], [1, 2]], d: [[0, 2], [1, 2]], e: [[0, 1], [0, 2]], f: [[0, 0], [0, 1]], g: [[0, 1], [1, 1]]
+};
+const digits = (value: number, x: number, y: number, size: number): Point[][] => [...String(Math.round(value))].flatMap((digit, i) =>
+  [...segments[digit]!].map(name => strokes[name]!.map(([dx, dy]): Point => [x + i * size * 0.8 + dx * size / 2, y + dy * size / 2])));
+
+export type Grid = { kind: Kind; powers: number[]; speeds: number[]; passes: number; cellMm: number; gapMm: number; lineSpacingMm?: number; label?: Settings };
+
+/** Small squares, each with its own power (across) and speed (down), to find settings for a material. */
+export function testGrid({ kind, powers, speeds, passes, cellMm, gapMm, lineSpacingMm = 0.1, label }: Grid) {
+  const [marginX, marginY] = label ? [7, 5] : [0, 0];
+  const cells = speeds.flatMap((speedMmS, row) => powers.map((powerPercent, column) => {
+    const [x, y] = [marginX + column * (cellMm + gapMm), marginY + row * (cellMm + gapMm)];
+    const square: Point[] = [[x, y], [x + cellMm, y], [x + cellMm, y + cellMm], [x, y + cellMm], [x, y]];
+    return { row: row + 1, column: column + 1, powerPercent, speedMmS, square };
+  }));
+  const job: Operation[] = cells.map(({ powerPercent, speedMmS, square }) => ({
+    kind, settings: { powerPercent, speedMmS, passes },
+    ...(kind === "engrave" ? { lines: fillRows([{ lines: [square], evenOdd: false }], lineSpacingMm), rows: true } : { lines: [square] })
+  }));
+  if (label) {
+    const lines = [
+      ...powers.flatMap((power, i) => digits(power, marginX + i * (cellMm + gapMm), 0, 3)),
+      ...speeds.flatMap((speed, i) => digits(speed, 0, marginY + i * (cellMm + gapMm) + (cellMm - 3) / 2, 3))
+    ];
+    job.unshift({ kind: "score", settings: label, lines });
+  }
+  return { job, legend: cells.map(({ square: _, ...cell }) => cell) };
+}
+
+/** Move a job so its outline, or its page, starts at `leftMm`, `topMm` on the bed. */
+export function placeJob(job: Operation[], leftMm: number, topMm: number, align: "design" | "page" = "design"): Operation[] {
+  const box: Pick<Box, "left" | "top"> = align === "page" ? { left: 0, top: 0 } : boxOf(job.flatMap(({ lines }) => lines));
+  return job.map(step => ({ ...step, lines: shift(step.lines, leftMm - box.left, topMm - box.top) }));
+}

@@ -1,0 +1,146 @@
+/** What this server remembers about jobs, sheets and materials, in files beside the pairing. Nothing here talks to the laser. */
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { storeFolder, type M2Options } from "./m2-direct.js";
+import { allLines, boxOf, overlaps, reach, within, type Box, type Kind, type Operation, type Settings } from "./m2-job.js";
+
+export type Material = {
+  name: string; thicknessMm: number; widthMm: number; heightMm: number;
+  /** Where its top-left corner is on the bed. */
+  leftMm: number; topMm: number;
+  /** A name for this particular piece, so later jobs can avoid what earlier ones used. */
+  sheet?: string;
+};
+
+export const materialBox = ({ leftMm, topMm, widthMm, heightMm }: Material): Box =>
+  ({ left: leftMm, top: topMm, right: leftMm + widthMm, bottom: topMm + heightMm });
+
+export type Job = {
+  id: string; name: string; host: string; material: Material; estimatedSeconds: number; loadedAt: string;
+  /** Finished jobs on the laser's own counter when this one was loaded. */
+  jobsDone?: number;
+  startedAt?: string; endedAt?: string; outcome?: string; tookSeconds?: number;
+  steps: ({ kind: Kind } & Settings)[];
+  /** Outline of the job, from the sheet's corner. */
+  area: Box;
+};
+
+const keep = 100;
+const jobsFolder = (options: M2Options) => join(storeFolder(options), "m2-jobs");
+const settingsFile = (options: M2Options) => join(storeFolder(options), "m2-materials.json");
+
+async function writeJson(path: string, value: unknown) {
+  const temporary = `${path}.${process.pid}.tmp`;
+  await writeFile(temporary, JSON.stringify(value), { mode: 0o600 });
+  await rename(temporary, path);
+}
+
+async function readJson<T>(path: string, missing: T): Promise<T> {
+  try {
+    return JSON.parse(await readFile(path, "utf8")) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return missing;
+    throw new Error(`Could not read ${path}.`);
+  }
+}
+
+/** Every remembered job, newest first. */
+export async function listJobs(options: M2Options): Promise<Job[]> {
+  const folder = jobsFolder(options);
+  const files = await readdir(folder).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return []; throw error; });
+  const jobs = await Promise.all(files.filter(file => /^[\da-f-]{36}\.json$/.test(file)).map(file => readJson<Job | undefined>(join(folder, file), undefined)));
+  return jobs.filter(job => job !== undefined).sort((a, b) => b.loadedAt.localeCompare(a.loadedAt));
+}
+
+export async function saveJob(
+  { job, ...about }: Pick<Job, "name" | "host" | "material" | "estimatedSeconds" | "jobsDone"> & { job: Operation[] }, options: M2Options
+): Promise<string> {
+  const folder = jobsFolder(options);
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  const id = randomUUID();
+  const { left, top, right, bottom } = boxOf(allLines(job));
+  const { leftMm, topMm } = about.material;
+  const saved: Job = {
+    id, ...about, loadedAt: new Date().toISOString(), steps: job.map(({ kind, settings }) => ({ kind, ...settings })),
+    area: { left: left - leftMm, top: top - topMm, right: right - leftMm, bottom: bottom - topMm }
+  };
+  await writeJson(join(folder, `${id}.lines.json`), job);
+  await writeJson(join(folder, `${id}.json`), saved);
+  // Named sheets are kept for longer than their drawings, so their used areas aren't forgotten.
+  for (const old of (await listJobs(options)).slice(keep)) {
+    await rm(join(folder, `${old.id}.lines.json`), { force: true });
+    if (!old.material.sheet) await rm(join(folder, `${old.id}.json`), { force: true });
+  }
+  return id;
+}
+
+export const updateJob = (job: Job, options: M2Options) => writeJson(join(jobsFolder(options), `${job.id}.json`), job);
+
+export async function readJob(id: string, options: M2Options): Promise<{ name: string; job: Operation[] }> {
+  if (!/^[\da-f-]{36}$/.test(id)) throw new Error("That isn't a job ID.");
+  const about = await readJson<Job | undefined>(join(jobsFolder(options), `${id}.json`), undefined);
+  const job = await readJson<Operation[] | undefined>(join(jobsFolder(options), `${id}.lines.json`), undefined);
+  if (!about || !job) throw new Error("That job isn't remembered. Use m2_job_history to list the ones that are.");
+  return { name: about.name, job };
+}
+
+/** The last job loaded on this laser, unless it is already known to be over. */
+export async function openJob(host: string, options: M2Options): Promise<Job | undefined> {
+  const [latest] = (await listJobs(options)).filter(job => job.host === host);
+  return latest?.outcome ? undefined : latest;
+}
+
+const sameSheet = (a: string | undefined, b: string | undefined) => a !== undefined && a.trim().toLowerCase() === b?.trim().toLowerCase();
+
+/** Areas of this sheet that earlier jobs used, in bed coordinates. Only a job known never to have started is left out. */
+export async function usedAreas(material: Material, options: M2Options): Promise<Box[]> {
+  if (!material.sheet) return [];
+  return (await listJobs(options)).filter(job => sameSheet(material.sheet, job.material.sheet) && job.outcome !== "never started")
+    .map(({ area }) => ({
+      left: area.left + material.leftMm, top: area.top + material.topMm, right: area.right + material.leftMm, bottom: area.bottom + material.topMm
+    }));
+}
+
+/** The free spot closest to a corner of the material, filling along its top or bottom edge first. */
+export async function findSpot(
+  { material, widthMm, heightMm, marginMm, corner, avoid }: {
+    material: Material; widthMm: number; heightMm: number; marginMm: number;
+    corner: "top-left" | "top-right" | "bottom-left" | "bottom-right"; avoid: { leftMm: number; topMm: number; widthMm: number; heightMm: number }[];
+  }, options: M2Options
+) {
+  const sheet = materialBox(material);
+  const used = [...await usedAreas(material, options), ...avoid.map(({ leftMm, topMm, widthMm: w, heightMm: h }) => ({
+    left: sheet.left + leftMm, top: sheet.top + topMm, right: sheet.left + leftMm + w, bottom: sheet.top + topMm + h
+  }))].map(({ left, top, right, bottom }) => ({ left: left - marginMm, top: top - marginMm, right: right + marginMm, bottom: bottom + marginMm }));
+  const inside = {
+    left: Math.max(sheet.left + marginMm, reach.left), top: Math.max(sheet.top + marginMm, reach.top),
+    right: Math.min(sheet.right - marginMm, reach.right), bottom: Math.min(sheet.bottom - marginMm, reach.bottom)
+  };
+  const [fromRight, fromBottom] = [corner.endsWith("right"), corner.startsWith("bottom")];
+  const steps = (size: number) => size < 0 ? [] : [...Array.from({ length: Math.floor(size) + 1 }, (_, i) => i), size];
+  for (const down of steps(inside.bottom - inside.top - heightMm)) for (const across of steps(inside.right - inside.left - widthMm)) {
+    const left = fromRight ? inside.right - widthMm - across : inside.left + across;
+    const top = fromBottom ? inside.bottom - heightMm - down : inside.top + down;
+    const box = { left, top, right: left + widthMm, bottom: top + heightMm };
+    if (within(box, inside) && !used.some(area => overlaps(area, box))) {
+      return { found: true, leftMm: Number(left.toFixed(2)), topMm: Number(top.toFixed(2)), areasAvoided: used.length };
+    }
+  }
+  return { found: false, areasAvoided: used.length, note: "There is no free space that size within the laser's reach on this material." };
+}
+
+export type Saved = { material: string; thicknessMm: number; kind: Kind; note?: string; savedAt: string } & Settings;
+
+export const listSettings = (options: M2Options) => readJson<Saved[]>(settingsFile(options), []);
+
+/** Remember settings that worked, replacing any for the same material, thickness and kind of step. */
+export async function saveSettings(entry: Omit<Saved, "savedAt">, options: M2Options) {
+  await mkdir(storeFolder(options), { recursive: true, mode: 0o700 });
+  const same = (other: Saved) => other.material.trim().toLowerCase() === entry.material.trim().toLowerCase() &&
+    other.thicknessMm === entry.thicknessMm && other.kind === entry.kind;
+  const all = await listSettings(options);
+  const saved = { ...entry, savedAt: new Date().toISOString() };
+  await writeJson(settingsFile(options), [...all.filter(other => !same(other)), saved]);
+  return { saved, replaced: all.find(same) ?? null };
+}

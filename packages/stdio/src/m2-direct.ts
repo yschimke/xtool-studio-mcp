@@ -248,6 +248,8 @@ export interface M2Options {
 }
 
 const defaultStore = () => join(homedir(), ".config", "xtool-studio-mcp", "m2.json");
+/** The folder that holds the pairing, and everything else this server remembers about the laser. */
+export const storeFolder = (options: M2Options) => dirname(options.storePath ?? defaultStore());
 
 async function loadStore(path: string): Promise<Store> {
   try {
