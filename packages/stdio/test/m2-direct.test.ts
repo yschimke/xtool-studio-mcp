@@ -91,7 +91,7 @@ test("pairs with a button press, then reads status, sending only reads", async (
       return ++polls < 2 ? { code: 1 } : { code: 0, data: { token: "kept", sessionToken: "s1" } };
     }
     if (sessionToken !== "s2") return { code: 403, message: "session token invalid or expired" };
-    if (url === "/v1/project/peripheral/lid") return { code: 0, data: { state: "on" } };
+    if (url === "/v1/project/peripheral/lid") return { code: 0, data: { state: false } };
     if (url === "/v1/project/running/status") return { code: 0, data: { state: "Working" } };
     if (url === "/v1/project/laser-head/get-temp") return { code: 5, message: "nope" };
     return { code: 0, data: { url } };
@@ -106,7 +106,7 @@ test("pairs with a button press, then reads status, sending only reads", async (
 
     const status = await readM2Status({}, options);
     assert.equal(status.mode, "Working");
-    assert.deepEqual(status.readings.lid, { state: "on" });
+    assert.equal(status.lidOpen, false);
     assert.match(status.unavailable!.headTemperature!, /5 nope/);
     assert.ok(!JSON.stringify(status).includes("kept"));
     assertOnlyReads(laser.requests);
