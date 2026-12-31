@@ -226,8 +226,11 @@ export function fillRows(areas: Area[], spacing: number): Point[][] {
       const b = line[(i + 1) % line.length]!;
       const [low, high] = a[1] < b[1] ? [a, b] : [b, a];
       // Rows sit halfway between multiples of the spacing, so shapes on round numbers don't graze them.
-      for (let row = Math.ceil(low[1] / spacing - 0.5); (row + 0.5) * spacing < high[1]; row++) {
+      // Start a row early and compare each row's own y: a rounded first row can miss one of the two edges that meet on it,
+      // which would fill the gaps in that row instead of the shapes.
+      for (let row = Math.ceil(low[1] / spacing - 0.5) - 1; (row + 0.5) * spacing < high[1]; row++) {
         const y = (row + 0.5) * spacing;
+        if (y < low[1]) continue;
         const x = low[0] + (high[0] - low[0]) * (y - low[1]) / (high[1] - low[1]);
         if (++crossed > maxCrossings) throw new Error("The design is too detailed to engrave this way.");
         const found = crossings.get(row);
@@ -247,6 +250,68 @@ export function fillRows(areas: Area[], spacing: number): Point[][] {
     }
   }
   return serpentine([...rows].map(([row, spans]) => ({ y: (row + 0.5) * spacing, spans })));
+}
+
+/** Works out each row again another way, and refuses rows that don't match the art, such as one filled inside out. */
+export function checkRows(rows: Point[][], areas: Area[], spacing: number): void {
+  type Span = [number, number];
+  const rowOf = (y: number) => Math.round(y / spacing - 0.5);
+  const got = new Map<number, Span[]>();
+  for (const [a, b] of rows) {
+    const row = rowOf(a![1]);
+    const span: Span = [Math.min(a![0], b![0]), Math.max(a![0], b![0])];
+    const spans = got.get(row);
+    if (spans) spans.push(span); else got.set(row, [span]);
+  }
+  // What the art covers a hair to one side of each row, so no corner is ever exactly on it.
+  const covered = (nudge: number) => {
+    const wanted = new Map<number, Span[]>();
+    for (const { lines, evenOdd } of areas) {
+      const edges = new Map<number, [x: number, direction: number][]>();
+      for (const line of lines) line.forEach((a, i) => {
+        const b = line[(i + 1) % line.length]!;
+        for (let row = rowOf(Math.min(a[1], b[1])) - 1; row <= rowOf(Math.max(a[1], b[1])) + 1; row++) {
+          const y = (row + 0.5) * spacing + nudge;
+          if ((a[1] > y) === (b[1] > y)) continue;
+          const edge: [number, number] = [a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]), a[1] > y ? -1 : 1];
+          const found = edges.get(row);
+          if (found) found.push(edge); else edges.set(row, [edge]);
+        }
+      });
+      for (const [row, found] of edges) {
+        const spans = wanted.get(row) ?? [];
+        let inside = 0;
+        found.sort((p, q) => p[0] - q[0]).forEach(([x, direction], i) => {
+          inside += evenOdd ? 1 : direction;
+          if (found[i + 1] && (evenOdd ? inside % 2 : inside)) spans.push([x, found[i + 1]![0]]);
+        });
+        wanted.set(row, spans);
+      }
+    }
+    return wanted;
+  };
+  const [above, below] = [covered(-1e-6), covered(1e-6)];
+  for (const row of new Set([...got.keys(), ...above.keys(), ...below.keys()])) {
+    const burned = got.get(row) ?? [];
+    // An edge that lies along the row may count either way.
+    if (Math.min(mismatch(burned, above.get(row) ?? []), mismatch(burned, below.get(row) ?? [])) > 0.5) {
+      throw new Error(`The engraving doesn't match the design ${((row + 0.5) * spacing).toFixed(2)} mm down, so it would leave a stray line. Nothing was planned. Please report this with the SVG.`);
+    }
+  }
+}
+
+/** How much of a row, in mm, is covered by only one of two sets of spans. */
+function mismatch(a: [number, number][], b: [number, number][]): number {
+  const ends = [...a.flatMap(([from, to]) => [[from, 1, 0], [to, -1, 0]]), ...b.flatMap(([from, to]) => [[from, 0, 1], [to, 0, -1]])];
+  let [inA, inB, last, total] = [0, 0, 0, 0];
+  for (const [x, da, db] of ends.sort((p, q) => p[0]! - q[0]!)) {
+    if (inA > 0 !== inB > 0) total += x! - last;
+    last = x!;
+    inA += da!;
+    inB += db!;
+  }
+  // Specks too small to burn are left out on purpose.
+  return Math.max(0, total - 0.03 * b.length);
 }
 
 /** Join touching spans, drop specks, and alternate the direction of each row. */
@@ -362,6 +427,7 @@ async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promis
     ...(fill ? [{ lines, evenOdd }] : []), ...(stroke ? strokeAreas(lines, { ...pen, width: Math.max(pen.width, spacing) }) : [])
   ]);
   const lines = fillRows(areas, spacing);
+  checkRows(lines, areas, spacing);
   if (!lines.length) throw new Error("A step has nothing to engrave. Only filled shapes and strokes can be engraved.");
   return { lines, rows: true, spacing };
 }
