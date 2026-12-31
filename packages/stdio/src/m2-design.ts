@@ -10,6 +10,8 @@ import { bed, boxOf, flatten, isClosed, order, orderCuts, shift, type Box, type 
 export type Layer = Settings & {
   kind: Kind;
   svgPath?: string;
+  /** The drawing itself, instead of its path. */
+  svg?: string;
   /** Use only shapes drawn in this color. */
   color?: string;
   imagePath?: string;
@@ -22,6 +24,8 @@ export type Layer = Settings & {
   xMm?: number;
   yMm?: number;
   lineSpacingMm?: number;
+  /** Fill all shapes as one, so that a shape inside another is a hole, as LightBurn does. Open shapes are refused. */
+  fillTogether?: boolean;
 };
 
 /** An outline to fill. Holes are whatever `evenOdd` or the direction of its lines says they are. */
@@ -309,7 +313,7 @@ async function readLimited(path: string, extensions: RegExp, maxMb: number): Pro
 async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promise<Pick<Operation, "lines" | "rows" | "spacing">> {
   const spacing = layer.lineSpacingMm ?? 0.1;
   const at = (lines: Point[][]) => shift(lines, layer.xMm ?? 0, layer.yMm ?? 0);
-  if ([layer.svgPath, layer.imagePath, layer.text].filter(Boolean).length !== 1) throw new Error("Give each step exactly one of svgPath, imagePath or text.");
+  if ([layer.svgPath, layer.svg, layer.imagePath, layer.text].filter(Boolean).length !== 1) throw new Error("Give each step exactly one of svgPath, imagePath or text.");
   if (layer.imagePath) {
     if (layer.kind !== "engrave") throw new Error("Photos can only be engraved.");
     if (!layer.widthMm) throw new Error("A photo needs widthMm.");
@@ -333,13 +337,14 @@ async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promis
     const box = boxOf(lines);
     shapes = [{ lines: at(shift(lines, -box.left, -box.top)), fill: "#000000", pen: { width: 0, join: "round", cap: "round", miterLimit: 4 }, evenOdd: false }];
   } else {
-    const all = readSvg((await readLimited(layer.svgPath!, /\.(svg)$/i, 5)).toString("utf8"));
+    const source = layer.svgPath ?? "The drawing";
+    const all = readSvg(layer.svg ?? (await readLimited(layer.svgPath!, /\.(svg)$/i, 5)).toString("utf8"));
     const color = normalizeColor(layer.color);
-    const colors = unused.get(layer.svgPath!) ?? new Set(all.flatMap(({ fill, stroke }) => [fill, stroke]).filter(c => c !== undefined));
+    const colors = unused.get(source) ?? new Set(all.flatMap(({ fill, stroke }) => [fill, stroke]).filter(c => c !== undefined));
     if (color) colors.delete(color); else colors.clear();
-    unused.set(layer.svgPath!, colors);
+    unused.set(source, colors);
     shapes = color ? all.filter(({ fill, stroke }) => fill === color || stroke === color) : all;
-    if (!shapes.length) throw new Error(`${layer.svgPath} has nothing drawn in ${layer.color ?? "any color"}.`);
+    if (!shapes.length) throw new Error(`${source} has nothing drawn in ${layer.color ?? "any color"}.`);
     if (color) shapes = shapes.map(shape => ({ ...shape, fill: shape.fill === color ? color : undefined, stroke: shape.stroke === color ? color : undefined }));
   }
   if (layer.kind !== "engrave") {
@@ -350,7 +355,10 @@ async function readLayer(layer: Layer, unused: Map<string, Set<string>>): Promis
   if (shapes.some(({ stroke, unevenStroke }) => stroke && unevenStroke)) {
     throw new Error("The SVG has a stroke that was stretched or skewed, so its thickness varies. Convert the stroke to a filled path first.");
   }
-  const areas = shapes.flatMap(({ lines, fill, stroke, pen, evenOdd }): Area[] => [
+  if (layer.fillTogether && shapes.some(({ lines, fill, stroke }) => !fill || stroke || !lines.every(isClosed))) {
+    throw new Error(`A shape in ${layer.color ?? "the design"} isn't a closed outline, so it can't be filled. Close it, or move it to another layer.`);
+  }
+  const areas = layer.fillTogether ? [{ lines: shapes.flatMap(({ lines }) => lines), evenOdd: true }] : shapes.flatMap(({ lines, fill, stroke, pen, evenOdd }): Area[] => [
     ...(fill ? [{ lines, evenOdd }] : []), ...(stroke ? strokeAreas(lines, { ...pen, width: Math.max(pen.width, spacing) }) : [])
   ]);
   const lines = fillRows(areas, spacing);

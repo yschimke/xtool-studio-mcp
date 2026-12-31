@@ -374,7 +374,7 @@ function takePlan(planId: string): Plan {
 export type Placement = { name: string; previewPath: string; leftMm: number; topMm: number; align?: "design" | "page"; material: Material };
 
 /** Check a job, save its picture, and remember it until the user approves it. Contacts nothing. */
-async function savePlan(unplaced: Operation[], { name, previewPath, leftMm, topMm, align, material }: Placement, options: M2Options) {
+export async function savePlan(unplaced: Operation[], { name, previewPath, leftMm, topMm, align, material }: Placement, options: M2Options) {
   newFile(previewPath, ".svg");
   checkSize(unplaced);
   const job = placeJob(unplaced, leftMm, topMm, align);

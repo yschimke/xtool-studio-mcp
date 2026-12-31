@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { pairM2, readM2Status, type M2Options } from "./m2-direct.js";
+import { planLightBurnJob } from "./lightburn.js";
 import { cancelM2Job, closeUpM2Job, filmM2Job, loadM2Job, pauseM2Job, photoM2, planM2Job, planM2TestGrid, repeatM2Job, watchM2Job } from "./m2-send.js";
 import { findSpot, listJobs, listSettings, saveSettings } from "./m2-store.js";
 
@@ -82,6 +83,20 @@ export function registerM2JobTools(server: McpServer, options: M2Options = {}): 
     },
     annotations: plans
   }, args => run(() => planM2Job(args, options)));
+
+  server.registerTool("m2_plan_lightburn_job", {
+    description: "Plan an xTool M2 job from the design open in LightBurn on this computer, with LightBurn's own layers, power, speed, passes and line interval. Needs LightBurn 2.3 or later with Allow AI Assistants (MCP) turned on. It only reads from LightBurn. It refuses, and lists why, if the design uses anything that wouldn't carry over. A Fill layer engraves. LightBurn's Line doesn't say whether to score or cut, so ask the user about each Line layer and pass their answer in lineLayers. Never guess it from the layer's name or power. Contacts no laser. Show the user the picture, position, settings, time and any warnings before loading it.",
+    inputSchema: {
+      name: z.string().min(1).max(100),
+      lineLayers: z.array(z.object({
+        layer: z.number().int().min(0).max(29).describe("The layer's number in LightBurn, such as 2 for layer 02."),
+        kind: z.enum(["score", "cut"]).describe("score marks the surface, cut goes through.")
+      })).max(30).default([]).describe("What the user said each Line layer is for. Omit it the first time to get the list to ask about."),
+      align: z.enum(["design", "page"]).default("design").describe("What leftMm and topMm position: the outline of what burns, or the box around everything on LightBurn's page, including layers with Output off. Use page when a sheet edge is drawn, or when front and back must line up."),
+      ...placement
+    },
+    annotations: { ...plans, openWorldHint: true }
+  }, args => run(() => planLightBurnJob(args, options)));
 
   server.registerTool("m2_plan_test_grid", {
     description: "Plan a grid of small squares with different powers (across) and speeds (down), to find settings for a material. " + showFirst + " Afterwards, save the best square's settings with m2_save_material_settings.",
