@@ -222,8 +222,11 @@ export function fillRows(areas: Area[], spacing: number): Point[][] {
       const b = line[(i + 1) % line.length]!;
       const [low, high] = a[1] < b[1] ? [a, b] : [b, a];
       // Rows sit halfway between multiples of the spacing, so shapes on round numbers don't graze them.
-      for (let row = Math.ceil(low[1] / spacing - 0.5); (row + 0.5) * spacing < high[1]; row++) {
+      // Start a row early and compare each row's own y: a rounded first row can miss one of the two edges that meet on it,
+      // which would fill the gaps in that row instead of the shapes.
+      for (let row = Math.ceil(low[1] / spacing - 0.5) - 1; (row + 0.5) * spacing < high[1]; row++) {
         const y = (row + 0.5) * spacing;
+        if (y < low[1]) continue;
         const x = low[0] + (high[0] - low[0]) * (y - low[1]) / (high[1] - low[1]);
         if (++crossed > maxCrossings) throw new Error("The design is too detailed to engrave this way.");
         const found = crossings.get(row);

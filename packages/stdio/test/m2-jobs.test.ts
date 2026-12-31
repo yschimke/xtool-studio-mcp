@@ -427,6 +427,16 @@ test("refuses designs far too large to fill, without trying", () => {
   assert.throws(() => fillRows([{ lines: Array.from({ length: 2000 }, () => square(300)), evenOdd: false }], 0.05), /too detailed/);
 });
 
+test("fills a row that passes through a corner without leaking into the gaps", () => {
+  // A corner on a row, give or take rounding, belongs to one of its two edges. Losing both turns the row inside out.
+  for (let row = 0; row < 3000; row++) for (const nudge of [0, 1e-14, -1e-14, 3e-14, -3e-14]) {
+    const y = (row + 0.5) * 0.1;
+    const corner: Point[] = [[0, y + nudge - 1], [1, y + nudge], [0, y + nudge + 1]];
+    const filled = fillRows([{ lines: [corner], evenOdd: true }], 0.1).filter(([start]) => Math.abs(start![1] - y) < 1e-9);
+    assert.equal(filled.length, 1, `row at ${y} mm`);
+  }
+});
+
 test("fills areas once, leaves holes, and alternates direction", () => {
   const square = (x: number, size: number): Point[] => [[x, x], [x + size, x], [x + size, x + size], [x, x + size], [x, x]];
   const area = (rows: Point[][], spacing: number) => rows.reduce((sum, [a, b]) => sum + Math.abs(b![0] - a![0]), 0) * spacing;
