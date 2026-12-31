@@ -164,6 +164,7 @@ These tools don't use Studio. They send only read requests from a fixed list, so
 | 工具 / Tool | 中文 | English |
 | --- | --- | --- |
 | `m2_plan_job` | 将 SVG、照片或文字规划为雕刻、划线和切割任务并生成位置预览，不连接机器 | Plan a job that engraves, scores and cuts SVGs, photos or text, and save a picture of where it lands. Contacts nothing |
+| `m2_plan_lightburn_job` | 读取本机 LightBurn 中打开的设计及其图层参数并规划任务，不连接机器 | Plan a job from the design open in LightBurn, with its layers and settings. Contacts no laser |
 | `m2_plan_test_grid` | 规划功率和速度测试网格 | Plan a grid of small squares to find a material's power and speed |
 | `m2_find_spot` | 在材料角落附近寻找未使用的位置 | Find a free spot near a corner of the material, avoiding what earlier jobs used |
 | `m2_material_settings` / `m2_save_material_settings` | 列出或保存已验证的材料参数 | List or save settings that worked |
@@ -179,6 +180,10 @@ These tools don't use Studio. They send only read requests from a fixed list, so
 默认关闭，设置环境变量 `XTOOL_M2_JOBS=1` 后启用。仅支持平台上的 20W 蓝光激光头。填充和照片雕刻使用切割任务中见过的指令，尚未在真机上验证，请先用小块废料测试。不支持彩色打印。没有远程启动或继续命令。切割、较强的雕刻以及薄于 2 mm 的材料，装载前必须确认底板上有保护垫。
 
 Off unless you set the environment variable `XTOOL_M2_JOBS=1`. Only the 20W blue laser on the flat bed is supported. Engraving follows the commands in one job made by xTool Studio. On a real M2 it has only been tried with solid squares at 240 mm/s and 0.1 mm row spacing, so start anything else, such as photos, with a small piece of scrap. Color printing isn't supported. There is no remote start or resume. Before loading a cut, a strong engraving, or anything on material thinner than 2 mm, you must confirm that a laser-safe pad covers the base plate.
+
+`m2_plan_lightburn_job` 需要本机的 LightBurn 2.3 或更高版本，并在设置的 Extensions 中开启 Allow AI Assistants (MCP)。它只读取 LightBurn。填充图层用于雕刻；线条图层可能是划线或切割，因此会先询问。遇到无法沿用的设置（如子图层、切缝补偿、桥接、打孔线、交叉填充或照片）时，会停止并说明原因。单个形状的 Power Scale 从已保存的项目文件读取，因此请先保存项目；无法确定它属于哪个形状时会停止。
+
+`m2_plan_lightburn_job` needs LightBurn 2.3 or later on the same computer, with Allow AI Assistants (MCP) turned on under Settings > Extensions. It only reads from LightBurn. Fill layers are engraved. A Line layer could mean score or cut, so it asks. It stops and says why if the design uses something that can't carry over, such as sub-layers, kerf, tabs, perforation, cross-hatch or photos. A shape's own Power Scale is read from the saved project, so save the project first. It stops if it can't tell which shape a Power Scale belongs to.
 
 Jobs and material settings are remembered beside the pairing, in `~/.config/xtool-studio-mcp/`.
 
