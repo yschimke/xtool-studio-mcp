@@ -10,7 +10,7 @@ import { after, before, test } from "node:test";
 import { PNG } from "pngjs";
 import { WebSocketServer, type WebSocket } from "ws";
 import { encodeFrame, encodePayload, pairM2, splitFrames } from "../src/m2-direct.js";
-import { fillRows, photoRows, placeJob, readLayers, readSvg, type Layer } from "../src/m2-design.js";
+import { checkRows, fillRows, photoRows, placeJob, readLayers, readSvg, type Layer } from "../src/m2-design.js";
 import { allLines, boxOf, buildGcode, checkGcode, checkSize, estimateSeconds, order, peakEnergy, type Operation, type Point } from "../src/m2-job.js";
 import { readCamera, toPhoto } from "../src/m2-camera.js";
 import { cancelM2Job, closeUpM2Job, closeUpSpots, filmM2Job, loadM2Job, pauseM2Job, photoM2, planM2Job, planM2TestGrid, repeatM2Job, watchM2Job } from "../src/m2-send.js";
@@ -435,6 +435,15 @@ test("fills a row that passes through a corner without leaking into the gaps", (
     const filled = fillRows([{ lines: [corner], evenOdd: true }], 0.1).filter(([start]) => Math.abs(start![1] - y) < 1e-9);
     assert.equal(filled.length, 1, `row at ${y} mm`);
   }
+});
+
+test("refuses rows that don't match the design", () => {
+  const square = (x: number, size: number): Point[] => [[x, x], [x + size, x], [x + size, x + size], [x, x + size]];
+  const areas = [{ lines: [square(0, 10), square(3, 4)], evenOdd: true }, { lines: [square(8, 6)], evenOdd: false }];
+  const rows = fillRows(areas, 0.1);
+  checkRows(rows, areas, 0.1);
+  assert.throws(() => checkRows([...rows, [[3, 5.05], [7, 5.05]]], areas, 0.1), /stray line/);
+  assert.throws(() => checkRows(rows.filter(([a]) => Math.abs(a![1] - 5.05) > 0.01), areas, 0.1), /5\.05 mm down/);
 });
 
 test("fills areas once, leaves holes, and alternates direction", () => {
