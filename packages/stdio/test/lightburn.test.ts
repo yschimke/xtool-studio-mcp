@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { convertLightBurn, planLightBurnJob, type LightBurnDesign } from "../src/lightburn.js";
+import { convertLightBurn, planLightBurnJob, readLightBurn, readPowerScales, type LightBurnDesign } from "../src/lightburn.js";
 import { readLayers } from "../src/m2-design.js";
 import { allLines, boxOf } from "../src/m2-job.js";
 
@@ -29,16 +29,25 @@ const drawing = (more = "") => `<?xml version="1.0" encoding="UTF-8" standalone=
   <rect transform="translate(30,-30)" style="stroke:#ff0000;stroke-width:0.050000mm;stroke-linecap:round;stroke-linejoin:round;fill:none" x="-10" y="-10" width="20" height="20"/>
   <path transform="matrix(1,0,0,-1,0,0)" style="stroke:none;fill:#0000ff;fill-rule:evenodd" d="${circle}"/>${more}
 </svg>`;
+const square = { x: 20, y: 20, width: 20, height: 20 };
 const design = (): LightBurnDesign => ({
-  speedUnit: "mm/min", distanceUnit: "mm", page: 1, pages: 1, svg: drawing(),
+  speedUnit: "mm/min", distanceUnit: "mm", page: 1, pages: 1, svg: drawing(), scales: [100, 100], parts: [{ scale: 100, svg: drawing() }],
   layers: [{ index: 1, color: "#0000ff" }, { index: 2, color: "#ff0000" }],
   cuts: [cut(1, "scan"), cut(2, "cut", { speed: 1500, max_power: 30, min_power: 30, num_passes: 2 })],
-  shapes: [{ id: 2, layer_index: 2, hidden: false }, { id: 3, layer_index: 1, hidden: false }]
+  shapes: [
+    { id: 2, layer_index: 2, hidden: false, type: "rect", bounds: square },
+    { id: 3, layer_index: 1, hidden: false, type: "path", bounds: { x: 28, y: 28, width: 10, height: 10 } }
+  ]
 });
 const score = [{ layer: 2, kind: "score" as const }];
 
 /** Convert the design after changing it. */
-const changed = (change: (d: any) => void, lines = score) => () => { const d = design(); change(d); return convertLightBurn(d, lines); };
+const changed = (change: (d: any) => void, lines = score) => () => { 
+  const d = design();
+  change(d);
+  if (d.parts.length === 1) d.parts[0]!.svg = d.svg;
+  return convertLightBurn(d, lines);
+};
 
 test("carries over sizes, positions, power, speed and passes", async () => {
   const { layers, warnings } = convertLightBurn(design(), score);
@@ -112,11 +121,57 @@ test("fills overlapping shapes as one, and refuses open ones", async () => {
   await assert.rejects(area('<path style="stroke:none;fill:#0000ff" d="M22 -32L32 -32L32 -22L22 -22"/>'), /closed outline/);
 });
 
-/** Answers like LightBurn's MCP server. */
-async function fakeLightBurn(change: (tool: string, asked: number, answer: any) => void = () => {}, name = "lightburn-mcp") {
+// As LightBurn 2.3.00 Beta 6 saves them. It leaves PowerScale out at 100%.
+const project = (...shapes: string[]) => `<?xml version="1.0" encoding="UTF-8"?>\n<LightBurnProject AppVersion="2.3.00" FormatVersion="1">\n${shapes.join("\n")}\n<Notes ShowOnLoad="0" Notes=""/>\n</LightBurnProject>`;
+const saved = (type: string, layer: number, more = "", inside = "") => `<Shape Type="${type}" CutIndex="${layer}"${more}><XForm>1 0 0 1 10 175</XForm>${inside}</Shape>`;
+
+test("finds each shape's Power Scale in the saved project", () => {
+  const live = design().shapes;
+  const scales = (file: string, shapes = live, pages = 1) => readPowerScales(file, shapes, pages);
+  assert.deepEqual(scales(project(saved("Rect", 2), saved("Path", 1))), [100, 100]);
+  assert.deepEqual(scales(project(saved("Rect", 2, ' PowerScale="37.5"'), saved("Path", 1, ' PowerScale="0"'))), [37.5, 0]);
+  const named = [{ ...live[0]!, name: 'a > "b" & é' }, live[1]!];
+  assert.deepEqual(scales(project(saved("Rect", 2, ' PowerScale="50" Name="a > &quot;b&quot; &amp; &#xe9;"'), saved("Path", 1)), named), [50, 100]);
+  // Nothing is turned down, so nothing has to match.
+  assert.deepEqual(scales(project(saved("Rect", 2)), live, 2), [100, 100]);
+
+  const half = ' PowerScale="50"';
+  for (const file of [project(saved("Path", 1, half), saved("Rect", 2)), project(saved("Rect", 2, half)), project(saved("Rect", 2, half), saved("Path", 3)),
+    project(saved("Rect", 2, half + ' Name="x"'), saved("Path", 1)), project(saved("Ellipse", 2, half), saved("Path", 1))]) assert.throws(() => scales(file), /isn't certain which/);
+  assert.throws(() => scales(project(saved("Rect", 2, half), saved("Path", 1)), live, 2), /several pages/);
+  assert.throws(() => scales(project(saved("Rect", 2, ' PowerScale="120"'), saved("Path", 1))), /120%/);
+  assert.throws(() => scales(project(saved("Rect", 2)).replace("</Shape>", "")), /couldn't be read/);
+
+  const group = [{ ...live[0]!, type: "group", layer_index: null, child_count: 2 }];
+  const grouped = (first: string, second: string, own = "") => project(saved("Group", 0, own, `<Children>${saved("Rect", 2, first)}${saved("Path", 1, second)}</Children>`));
+  assert.deepEqual(scales(grouped(half, half), group), [50]);
+  assert.throws(() => scales(grouped(half, ""), group), /Ungroup it/);
+  assert.throws(() => scales(grouped(half, half, half), group), /Ungroup it/);
+});
+
+test("gives each Power Scale its own power, and stops when it isn't certain", () => {
+  const split = (d: any) => {
+    d.scales = [100, 50];
+    d.parts = [{ scale: 100, svg: drawing() }, { scale: 50, svg: drawing() }];
+    d.shapes = [{ ...d.shapes[1], bounds: { x: 0, y: 0, width: 5, height: 5 } }, { ...d.shapes[1], id: 4 }];
+    d.cuts = [cut(1, "scan", { min_power: 0 })];
+  };
+  assert.deepEqual(changed(split, [])().layers.map(({ powerPercent }) => powerPercent), [60, 30]);
+  assert.throws(changed(d => { split(d); d.cuts[0].params.min_power = 60; }, []), /Set that layer's Min Power to 0/);
+  assert.throws(changed(d => { split(d); d.cuts[0].params.min_power = undefined; }, []), /Set that layer's Min Power to 0/);
+  assert.throws(changed(d => { split(d); d.parts[1].scale = 0; }, []), /power at 0% Power Scale 0%/);
+  assert.throws(changed(d => { split(d); d.shapes[0].bounds = { x: 30, y: 30, width: 5, height: 5 }; }, []), /overlap/);
+});
+
+/** Answers like LightBurn's MCP server, with a project file saved next to it. */
+async function fakeLightBurn(change: (tool: string, asked: number, answer: any) => void = () => {}, name = "lightburn-mcp", file = project(saved("Rect", 2), saved("Path", 1))) {
+  const dir = await mkdtemp(join(tmpdir(), "lightburn-app-"));
+  const filename = join(dir, "design.lbrn2");
+  await writeFile(filename, file);
   const asked: string[] = [];
   const d = design();
   const answers: Record<string, unknown> = {
+    get_project: { filename, modified: false },
     get_units: { units: d.speedUnit, distance_units: d.distanceUnit }, get_layers: { layers: d.layers }, get_cuts: { cuts: d.cuts },
     get_shapes: { shapes: d.shapes, total: 2, page: 1, page_count: 1 }, export_shapes: { svg: d.svg }
   };
@@ -130,14 +185,42 @@ async function fakeLightBurn(change: (tool: string, asked: number, answer: any) 
     if (method === "tools/call") {
       asked.push(params.name);
       const answer = structuredClone(answers[params.name]);
+      // LightBurn crops the drawing to the shapes it was asked for.
+      if (params.name === "export_shapes" && params.arguments.ids.join() === "2") answer.svg = drawing().replace(/\n  <path[^>]*>/, "");
+      if (params.name === "export_shapes" && params.arguments.ids.join() === "3") {
+        answer.svg = drawing().replace(/\n  <rect[^>]*>/, "").replace(/width="20.*?viewBox="[^"]*"/, 'width="10.000mm" height="10.000mm" viewBox="28.000000 -38.000000 10.000000 10.000000"');
+      }
       change(params.name, asked.filter(tool => tool === params.name).length, answer);
       result = { content: [{ type: "text", text: JSON.stringify(answer) }] };
     }
     response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result }));
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  return { asked, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`, stop: () => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }) };
+  return { asked, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`, stop: () => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }).then(() => rm(dir, { recursive: true, force: true })) };
 }
+
+test("keeps every shape's place when strengths are drawn separately", async () => {
+  const start = (file: string, change?: Parameters<typeof fakeLightBurn>[0]) => fakeLightBurn((tool, asked, answer) => {
+    if (tool === "get_cuts") for (const { params } of answer.cuts) params.min_power = 0;
+    change?.(tool, asked, answer);
+  }, undefined, file);
+  const file = project(saved("Rect", 2), saved("Path", 1, ' PowerScale="50"'));
+  const app = await start(file);
+  const lost = await start(file, (tool, asked, answer) => { if (tool === "export_shapes" && asked === 3) answer.svg = answer.svg.replace(/<path[^>]*>/, ""); });
+  const unsaved = await start(file, (tool, _, answer) => { if (tool === "get_project") answer.modified = true; });
+  const never = await start(file, (tool, _, answer) => { if (tool === "get_project") answer.filename = ""; });
+  try {
+    const { job } = await readLayers(convertLightBurn(await readLightBurn(app.url), score).layers);
+    assert.deepEqual(job.map(({ kind, settings }) => [kind, settings.powerPercent]), [["engrave", 30], ["score", 30]]);
+    const box = boxOf(job[0]!.lines);
+    for (const [got, want] of [[box.left, 8], [box.right, 18], [box.top, 2], [box.bottom, 12]] as const) assert.ok(Math.abs(got - want) < 0.1, `${got} ${want}`);
+    await assert.rejects(readLightBurn(lost.url), /drew shapes differently/);
+    await assert.rejects(readLightBurn(unsaved.url), /Save the project/);
+    await assert.rejects(readLightBurn(never.url), /Save the project/);
+  } finally {
+    await Promise.all([app, lost, unsaved, never].map(({ stop }) => stop()));
+  }
+});
 
 test("plans a job from LightBurn, only reading from it", async () => {
   const dir = await mkdtemp(join(tmpdir(), "lightburn-test-"));
@@ -152,7 +235,6 @@ test("plans a job from LightBurn, only reading from it", async () => {
     const result = await plan("a.svg", app.url);
     assert.deepEqual(result.placementMm, { left: 25, top: 25, right: 45, bottom: 45 });
     assert.deepEqual(result.steps.map(({ kind }) => kind), ["engrave", "score"]);
-    assert.match(result.notChecked, /Power Scale/);
     assert.ok(app.asked.every(tool => tool.startsWith("get_") || tool === "export_shapes"));
     assert.equal((await plan("b.svg", app.url, [{ layer: 2, kind: "cut" as "score" }])).needsBasePlatePad, true);
 

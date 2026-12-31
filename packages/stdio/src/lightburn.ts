@@ -1,4 +1,5 @@
 /** Reads the design open in LightBurn on this computer, through its own MCP server. It only reads, and never talks to the laser. */
+import { readFile } from "node:fs/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { M2Options } from "./m2-direct.js";
@@ -11,11 +12,64 @@ const unhide = "Show it, or turn off its layer's Output, so it's clear whether i
 type Fields = Record<string, unknown>;
 type LightBurnLayer = { index: number; color: string };
 type Cut = Fields & { index: number; layer_index: number; kind: string; mode?: string; name?: string; enabled: boolean; hidden: boolean; priority: number; shape_count: number; params: Fields };
-type LightBurnShape = { layer_index: number | null; hidden: boolean; id: number; child_count?: number };
+type LightBurnShape = {
+  layer_index: number | null; hidden: boolean; id: number; type: string; name?: string; child_count?: number;
+  bounds: { x: number; y: number; width: number; height: number };
+};
 export type LightBurnDesign = {
   speedUnit: string; distanceUnit: string; layers: LightBurnLayer[]; cuts: Cut[]; shapes: LightBurnShape[]; svg: string; page: number; pages: number;
+  /** Each shape's Power Scale, in the same order as `shapes`. */
+  scales: number[];
+  /** The drawing split by Power Scale. */
+  parts: { scale: number; svg: string }[];
 };
 export type LineKind = { layer: number; kind: "score" | "cut" };
+
+type SavedShape = { type: string; layer: number; name: string; scale?: number; children: SavedShape[] };
+const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+/** The shapes in a saved LightBurn project, in order. Power Scale is left out of the file at 100%. */
+function savedShapes(file: string): SavedShape[] {
+  const root: SavedShape = { type: "", layer: 0, name: "", children: [] };
+  const open = [root];
+  for (const [, end, attributes, empty] of file.matchAll(/<(\/?)Shape\b((?:\s+[\w:]+="[^"]*")*)\s*(\/?)>/g)) {
+    if (end) { open.pop(); continue; }
+    const read = Object.fromEntries([...attributes!.matchAll(/([\w:]+)="([^"]*)"/g)].map(([, key, value]) => [key, value!]));
+    const name = (read.Name ?? "").replace(/&(?:#(x?)([\da-f]+)|(\w+));/gi, (_: string, hex: string, code: string, word?: string) => word ? entities[word] ?? "" : String.fromCodePoint(parseInt(code, hex ? 16 : 10)));
+    const shape: SavedShape = { type: read.Type ?? "", layer: Number(read.CutIndex), name, children: [] };
+    if (read.PowerScale !== undefined) shape.scale = Number(read.PowerScale);
+    open.at(-1)?.children.push(shape);
+    if (!empty) open.push(shape);
+  }
+  if (open.length !== 1 || open[0] !== root) throw new Error("The saved LightBurn project couldn't be read.");
+  return root.children;
+}
+
+/** Each shape's Power Scale. LightBurn's MCP server leaves it out, so it comes from the saved project, which must match what is open. */
+export function readPowerScales(file: string, shapes: LightBurnShape[], pages: number): number[] {
+  const saved = savedShapes(file);
+  const all = (shape: SavedShape): SavedShape[] => [shape, ...shape.children.flatMap(all)];
+  if (saved.flatMap(all).every(({ scale }) => scale === undefined || scale === 100)) return shapes.map(() => 100);
+  if (pages > 1) throw new Error("A shape has a Power Scale below 100%, and the project has several pages, so it isn't certain which shape that is. Save this page as its own project.");
+  const same = (a: SavedShape, b: LightBurnShape) => a.name === (b.name ?? "") && a.children.length === (b.child_count ?? 0) &&
+    (b.type === "group" || a.layer === b.layer_index) &&
+    (!["group", "rect", "ellipse", "path"].includes(b.type) || a.type.toLowerCase() === b.type);
+  if (saved.length !== shapes.length || !saved.every((shape, i) => same(shape, shapes[i]!))) {
+    throw new Error("A shape has a Power Scale below 100%, but the saved project doesn't match what is open in LightBurn, so it isn't certain which shape that is. Save the project and try again.");
+  }
+  return saved.map(shape => {
+    const scales = new Set(all(shape).filter(({ children }) => !children.length).map(({ scale = 100 }) => scale));
+    const [scale] = scales;
+    if (scales.size > 1 || (shape.children.length && all(shape).some(({ children, scale = 100 }) => children.length && scale !== 100))) {
+      throw new Error("A group in LightBurn has shapes with different Power Scales. Ungroup it and save the project, so each one gets its own power.");
+    }
+    if (!(scale! >= 0 && scale! <= 100)) throw new Error(`A shape has a Power Scale of ${scale}%, which this can't use.`);
+    return scale!;
+  });
+}
+
+const drawnShapes = (svg: string) => [...svg.matchAll(/<(?!svg\b)\w[^>]*>/g)].map(([tag]) => tag);
+const page = /\bwidth="[^"]*"\s+height="[^"]*"\s+viewBox="[^"]*"/;
 
 /** Read everything on the page shown in LightBurn. */
 export async function readLightBurn(url = address): Promise<LightBurnDesign> {
@@ -33,7 +87,14 @@ export async function readLightBurn(url = address): Promise<LightBurnDesign> {
       if (isError) throw new Error(`LightBurn couldn't answer ${name}: ${text.slice(0, 300)}`);
       return JSON.parse(text) as T;
     };
+    const project = async () => {
+      const { filename, modified } = await ask<{ filename?: string; modified: boolean }>("get_project");
+      const file = filename && !modified ? await readFile(filename, "utf8").catch(() => "") : "";
+      if (!file.includes("<LightBurnProject")) throw new Error("Save the project in LightBurn first. A shape's own Power Scale can only be read from the saved file.");
+      return { file };
+    };
     const settings = async () => ({
+      ...await project(),
       units: await ask<{ units: string; distance_units: string }>("get_units"),
       layers: (await ask<{ layers: LightBurnLayer[] }>("get_layers")).layers,
       cuts: (await ask<{ cuts: Cut[] }>("get_cuts", { detail: "full" })).cuts
@@ -52,11 +113,25 @@ export async function readLightBurn(url = address): Promise<LightBurnDesign> {
       const inside = JSON.stringify(await ask("get_shapes", { id: group.id }));
       if (inside.includes('"hidden":true')) throw new Error(`A shape inside a group is hidden in LightBurn. ${unhide}`);
     }
-    const { svg } = await ask<{ svg: string }>("export_shapes", { ids: before.shapes.map(({ id }) => id) });
+    const scales = readPowerScales(before.file, before.shapes, before.pages);
+    const draw = async (shapes: LightBurnShape[]) => (await ask<{ svg: string }>("export_shapes", { ids: shapes.map(({ id }) => id) })).svg;
+    const svg = await draw(before.shapes);
+    const parts = [{ scale: scales[0]!, svg }];
+    if (new Set(scales).size > 1) {
+      parts.pop();
+      // LightBurn crops each drawing to its shapes, so give them all the same page to keep their positions.
+      const whole = page.exec(svg)?.[0];
+      for (const scale of [...new Set(scales)].sort((a, b) => b - a)) {
+        const part = await draw(before.shapes.filter((_, i) => scales[i] === scale));
+        if (!whole || !page.test(part)) throw new Error("LightBurn's drawing has no size, so its shapes can't be lined up.");
+        parts.push({ scale, svg: part.replace(page, () => whole) });
+      }
+      if (parts.flatMap(part => drawnShapes(part.svg)).sort().join() !== drawnShapes(svg).sort().join()) throw new Error("LightBurn drew shapes differently when they were split by Power Scale. Put each strength on its own layer instead.");
+    }
     // Lines from one moment with settings from another could burn at the wrong power.
     if (JSON.stringify({ ...await settings(), ...await listShapes() }) !== JSON.stringify(before)) throw new Error("The design changed in LightBurn while it was being read. Try again.");
-    const { units, ...design } = before;
-    return { ...design, svg, speedUnit: units.units, distanceUnit: units.distance_units };
+    const { units, file: _, ...design } = before;
+    return { ...design, svg, scales, parts, speedUnit: units.units, distanceUnit: units.distance_units };
   } finally {
     await client.close().catch(() => {});
   }
@@ -87,7 +162,7 @@ const at = (cut: Cut, path: string) => path.split(".").reduce<unknown>((value, k
 
 /** Turn a LightBurn design into steps for the M2. Refuses anything that would come out differently. */
 export function convertLightBurn(design: LightBurnDesign, lines: LineKind[] = []): { layers: Layer[]; warnings: string[] } {
-  const { cuts, svg } = design;
+  const { cuts, svg, shapes, scales } = design;
   const warnings: string[] = [];
   const stops: string[] = [];
   const perSecond = mmPerSecond[design.speedUnit];
@@ -137,18 +212,32 @@ export function convertLightBurn(design: LightBurnDesign, lines: LineKind[] = []
     };
     if (!Number.isInteger(settings.passes)) stops.push(`${name} doesn't have a whole number of passes.`);
     if ((at(cut, "params.gantry.run_blower") ?? true) === false) warnings.push(`${name} has Air Assist off in LightBurn. Jobs sent this way don't change the air for each layer.`);
+    // Every strength on this layer becomes its own step.
+    const parts = design.parts.filter(part => part.svg.toLowerCase().includes(color));
+    const steps = (step: Omit<Layer, "powerPercent" | "svg">): Layer[] => parts.map(part => ({
+      ...step, svg: part.svg,
+      powerPercent: part.scale === 100 ? settings.powerPercent : within(Number(params.max_power) * part.scale / 100, `power at ${part.scale}% Power Scale`, "%", 1, 100)
+    }));
+    if (parts.some(({ scale }) => scale !== 100) && params.min_power !== 0) {
+      stops.push(`${name} has a shape with its own Power Scale, and a Min Power of ${params.min_power}%. LightBurn scales between Min Power and Max Power, so 50% wouldn't be half power. Set that layer's Min Power to 0 and save the project. If LightBurn doesn't show Min Power, its update_cut tool can set it, if the user agrees.`);
+    }
     if (mode === "scan") {
+      const filled = shapes.flatMap(({ bounds, layer_index, child_count }, i) => layer_index === cut.layer_index || child_count ? [{ ...bounds, scale: scales[i] }] : []);
+      if (parts.length > 1 && filled.some((a, i) => filled.slice(i + 1).some(b => a.scale !== b.scale &&
+        a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height))) {
+        stops.push(`${name} fills shapes that overlap and have different Power Scales, so it isn't certain how strong the overlap should be. Move them apart, or give them the same Power Scale.`);
+      }
       // LightBurn's guide doesn't say which unit the interval is in when distances are shown in inches.
       if (design.distanceUnit !== "mm") stops.push(`LightBurn shows distances in ${design.distanceUnit}. Choose millimeters in its settings, so that ${name}'s line interval is certain.`);
-      return [{ kind: "engrave", ...settings, svg, color, fillTogether: true, lineSpacingMm: within(params.interval, "line interval", " mm", 0.05, 1) }];
+      return steps({ kind: "engrave", ...settings, color, fillTogether: true, lineSpacingMm: within(params.interval, "line interval", " mm", 0.05, 1) });
     }
     if (typeof params.min_power === "number" && params.min_power < settings.powerPercent) {
-      warnings.push(`${name} has a Min Power of ${params.min_power}%. This job uses its Max Power, ${settings.powerPercent}%, all the way round, including corners.`);
+      warnings.push(`${name} has a Min Power of ${params.min_power}%. This job doesn't slow the power down in corners: each shape gets one power all the way round.`);
     }
     const chosen = lines.filter(({ layer }) => layer === cut.layer_index);
     if (chosen.length > 1) stops.push(`${name} is listed more than once in lineLayers.`);
     if (!chosen[0]) unclear.push(`${name}, ${color}, ${settings.powerPercent}% at ${settings.speedMmS} mm/s, passes: ${settings.passes}`);
-    return [{ kind: chosen[0]?.kind ?? "score", ...settings, svg, color }];
+    return steps({ kind: chosen[0]?.kind ?? "score", ...settings, color });
   });
   for (const { layer } of lines) {
     if (!used.some(cut => cut.layer_index === layer && cut.mode === "cut")) stops.push(`lineLayers lists layer ${layer}, which isn't a Line layer with its Output on.`);
@@ -159,11 +248,11 @@ export function convertLightBurn(design: LightBurnDesign, lines: LineKind[] = []
   }
 
   // Inside LightBurn's drawing every number is in mm, and it also writes the unit after a line's width.
-  const plain = svg.replace(/(stroke-width:\s*[\d.]+)mm/g, "$1");
+  const plain = (drawing: string) => drawing.replace(/(stroke-width:\s*[\d.]+)mm/g, "$1");
   const order = layers.map(({ kind }) => ["engrave", "score", "cut"].indexOf(kind));
   if (order.some((step, i) => i && step < order[i - 1]!)) warnings.push("LightBurn has these layers in another order. This job engraves first, then scores, then cuts.");
   if (design.pages > 1) warnings.push(`Only page ${design.page} of ${design.pages} is in this job, the one shown in LightBurn.`);
-  return { layers: layers.map(layer => ({ ...layer, svg: plain })), warnings };
+  return { layers: layers.map(layer => ({ ...layer, svg: plain(layer.svg!) })), warnings };
 }
 
 export async function planLightBurnJob({ lineLayers, ...placement }: Placement & { lineLayers?: LineKind[] }, options: M2Options = {}, url?: string) {
@@ -176,8 +265,5 @@ export async function planLightBurnJob({ lineLayers, ...placement }: Placement &
   if (strange.length) throw new Error(`LightBurn's drawing has shapes in ${strange.join(", ")}, which matches none of its layers.`);
   const plan = await savePlan(job, placement, options);
   const all = [...warnings, ...(plan.warnings ?? [])];
-  return {
-    ...plan, ...(all.length ? { warnings: all } : {}),
-    notChecked: "LightBurn doesn't report a shape's own Power Scale, so a shape set below 100% would burn at its layer's full power. Ask the user if they changed it."
-  };
+  return { ...plan, ...(all.length ? { warnings: all } : {}) };
 }

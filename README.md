@@ -181,9 +181,9 @@ These tools don't use Studio. They send only read requests from a fixed list, so
 
 Off unless you set the environment variable `XTOOL_M2_JOBS=1`. Only the 20W blue laser on the flat bed is supported. Engraving follows the commands in one job made by xTool Studio. On a real M2 it has only been tried with solid squares at 240 mm/s and 0.1 mm row spacing, so start anything else, such as photos, with a small piece of scrap. Color printing isn't supported. There is no remote start or resume. Before loading a cut, a strong engraving, or anything on material thinner than 2 mm, you must confirm that a laser-safe pad covers the base plate.
 
-`m2_plan_lightburn_job` 需要本机的 LightBurn 2.3 或更高版本，并在设置的 Extensions 中开启 Allow AI Assistants (MCP)。它只读取 LightBurn。填充图层用于雕刻；线条图层可能是划线或切割，因此会先询问。遇到无法沿用的设置（如子图层、切缝补偿、桥接、打孔线、交叉填充或照片）时，会停止并说明原因。
+`m2_plan_lightburn_job` 需要本机的 LightBurn 2.3 或更高版本，并在设置的 Extensions 中开启 Allow AI Assistants (MCP)。它只读取 LightBurn。填充图层用于雕刻；线条图层可能是划线或切割，因此会先询问。遇到无法沿用的设置（如子图层、切缝补偿、桥接、打孔线、交叉填充或照片）时，会停止并说明原因。单个形状的 Power Scale 从已保存的项目文件读取，因此请先保存项目；无法确定它属于哪个形状时会停止。
 
-`m2_plan_lightburn_job` needs LightBurn 2.3 or later on the same computer, with Allow AI Assistants (MCP) turned on under Settings > Extensions. It only reads from LightBurn. Fill layers are engraved. A Line layer could mean score or cut, so it asks. It stops and says why if the design uses something that can't carry over, such as sub-layers, kerf, tabs, perforation, cross-hatch or photos. LightBurn doesn't report a shape's Power Scale, so that can't be checked.
+`m2_plan_lightburn_job` needs LightBurn 2.3 or later on the same computer, with Allow AI Assistants (MCP) turned on under Settings > Extensions. It only reads from LightBurn. Fill layers are engraved. A Line layer could mean score or cut, so it asks. It stops and says why if the design uses something that can't carry over, such as sub-layers, kerf, tabs, perforation, cross-hatch or photos. A shape's own Power Scale is read from the saved project, so save the project first. It stops if it can't tell which shape a Power Scale belongs to.
 
 Jobs and material settings are remembered beside the pairing, in `~/.config/xtool-studio-mcp/`.
 

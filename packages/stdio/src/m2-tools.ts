@@ -85,7 +85,7 @@ export function registerM2JobTools(server: McpServer, options: M2Options = {}): 
   }, args => run(() => planM2Job(args, options)));
 
   server.registerTool("m2_plan_lightburn_job", {
-    description: "Plan an xTool M2 job from the design open in LightBurn on this computer, with LightBurn's own layers, power, speed, passes and line interval. Needs LightBurn 2.3 or later with Allow AI Assistants (MCP) turned on. It only reads from LightBurn. It refuses, and lists why, if the design uses anything that wouldn't carry over. A Fill layer engraves. LightBurn's Line doesn't say whether to score or cut, so ask the user about each Line layer and pass their answer in lineLayers. Never guess it from the layer's name or power. Contacts no laser. Show the user the picture, position, settings, time and any warnings before loading it.",
+    description: "Plan an xTool M2 job from the design open in LightBurn on this computer, with LightBurn's own layers, power, speed, passes and line interval. Needs LightBurn 2.3 or later with Allow AI Assistants (MCP) turned on. It only reads from LightBurn. The project must be saved, because a shape's own Power Scale is only in the saved file. It refuses, and lists why, if the design uses anything that wouldn't carry over. A Fill layer engraves. LightBurn's Line doesn't say whether to score or cut, so ask the user about each Line layer and pass their answer in lineLayers. Never guess it from the layer's name or power. Contacts no laser. Show the user the picture, position, settings, time and any warnings before loading it.",
     inputSchema: {
       name: z.string().min(1).max(100),
       lineLayers: z.array(z.object({
